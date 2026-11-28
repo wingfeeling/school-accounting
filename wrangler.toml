@@ -18,6 +18,6 @@ database_id = "f5082d56-ff54-43c0-90d2-4c83cdb91598"
 FIREBASE_PROJECT_ID = "thvs-accounting"
 FIREBASE_API_KEY = "AIzaSyDOmMqZ-YpK4boPPcph6w2sjyjROBgiADw"
 FIREBASE_AUTH_DOMAIN = "thvs-accounting.firebaseapp.com"
-LOGIN_HINT_DOMAIN = "mail.thvs.tp.edu.tw"
+LOGIN_HINT_DOMAIN = ""
 # 平台管理員（可新增學校）。多人用逗號分隔。
 SUPER_ADMIN_EMAILS = "wingfeeling@gmail.com"
