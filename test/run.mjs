@@ -1,0 +1,276 @@
+// 本機整合測試：用本機 D1 資料庫 + 自製 RSA 金鑰簽出的假登入憑證，跑過所有權限規則。
+// 執行：npm test（每次都用全新的記憶體資料庫，並套用 migrations/ 裡所有檔案）
+import { getPlatformProxy } from 'wrangler';
+import { createApp } from '../src/app.js';
+import { verifyFirebaseToken } from '../src/auth.js';
+import { ensureSchema, MIGRATIONS } from '../src/schema.js';
+
+const PROJECT = 'test-project';
+const { privateKey, publicKey } = await crypto.subtle.generateKey(
+  { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+  true, ['sign', 'verify']);
+const { privateKey: rogueKey } = await crypto.subtle.generateKey(
+  { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+  true, ['sign', 'verify']);
+const keys = new Map([['k1', publicKey]]);
+
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+async function token(email, { uid = 'uid-' + email, key = privateKey, aud = PROJECT, exp = 3600, verified = true, provider = 'google.com' } = {}) {
+  const t = Math.floor(Date.now() / 1000);
+  const h = b64u(JSON.stringify({ alg: 'RS256', kid: 'k1' }));
+  const p = b64u(JSON.stringify({
+    aud, iss: `https://securetoken.google.com/${aud}`, sub: uid, iat: t - 10, auth_time: t - 10, exp: t + exp,
+    email, email_verified: verified, name: email.split('@')[0], firebase: { sign_in_provider: provider },
+  }));
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(`${h}.${p}`));
+  return `${h}.${p}.${b64u(sig)}`;
+}
+
+const { env, dispose } = await getPlatformProxy({ persist: false });
+// 資料表由 app 自動建立；這裡先跑一次並確認重跑不會出錯
+await ensureSchema(env.DB);
+const SA = 'boss@mail.thvs.tp.edu.tw';
+const testEnv = { ...env, FIREBASE_PROJECT_ID: PROJECT, SUPER_ADMIN_EMAILS: SA };
+const app = createApp({ verify: (t, p) => verifyFirebaseToken(t, p, async () => keys) });
+
+async function call(method, path, tok, body) {
+  const headers = {};
+  if (tok) headers.authorization = `Bearer ${tok}`;
+  if (body) headers['content-type'] = 'application/json';
+  const res = await app(new Request('https://x' + path, { method, headers, body: body && JSON.stringify(body) }), testEnv);
+  return { status: res.status, data: await res.json() };
+}
+
+let pass = 0, fail = 0;
+function check(name, cond, extra) {
+  if (cond) { pass++; console.log('  ✓', name); }
+  else { fail++; console.log('  ✗', name, extra !== undefined ? JSON.stringify(extra) : ''); }
+}
+
+const sa = await token(SA);
+const adminT = await token('admin@mail.thvs.tp.edu.tw');
+const accT = await token('acc@mail.thvs.tp.edu.tw');
+const viewT = await token('view@mail.thvs.tp.edu.tw');
+
+console.log('資料表自動建立');
+const applied = (await env.DB.prepare('SELECT name FROM _app_migrations ORDER BY name').all()).results.map((r) => r.name);
+check('所有版本都已套用', applied.join() === MIGRATIONS.map((m) => m.name).join(), applied);
+check('資料表與觸發器都存在', (await env.DB.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name IN ('vouchers','gl_entries','gl_no_update','audit_log_no_delete')").first()).n === 4);
+
+console.log('登入驗證');
+check('沒登入 → 401', (await call('GET', '/api/me')).status === 401);
+check('偽造簽章 → 401', (await call('GET', '/api/me', await token(SA, { key: rogueKey }))).status === 401);
+check('別的 Firebase 專案 → 401', (await call('GET', '/api/me', await token(SA, { aud: 'other' }))).status === 401);
+check('過期 → 401', (await call('GET', '/api/me', await token(SA, { exp: -3600 }))).status === 401);
+check('email 未驗證 → 401', (await call('GET', '/api/me', await token(SA, { verified: false }))).status === 401);
+check('非 Google 登入 → 401', (await call('GET', '/api/me', await token(SA, { provider: 'password' }))).status === 401);
+check('不在名單的帳號 → 403', (await call('GET', '/api/me', adminT)).status === 403);
+const meSA = await call('GET', '/api/me', sa);
+check('平台管理員可登入', meSA.status === 200 && meSA.data.user.is_super_admin, meSA);
+
+console.log('學校與科目表');
+check('非網域格式被擋', (await call('POST', '/api/orgs', sa, { name: 'X', allowed_domains: 'not a domain' })).status === 400);
+const created = await call('POST', '/api/orgs', sa, {
+  name: '大華高中', short_name: '大華', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: 'admin@mail.thvs.tp.edu.tw' });
+check('建立學校並套用科目範本', created.status === 201 && created.data.seeded_accounts > 90, created);
+const org = created.data.org.id;
+const other = (await call('POST', '/api/orgs', sa, { name: '別的學校', allowed_domains: 'other.edu.tw' })).data.org.id;
+
+const accts = (await call('GET', `/api/orgs/${org}/accounts`, adminT)).data;
+const byCode = Object.fromEntries(accts.map((a) => [a.code, a]));
+check('科目層級正確（1101 在第 3 層、上層是 11）', byCode['1101'].level === 3 && byCode['1101'].parent_id === byCode['11'].id);
+check('累計折舊是貸方餘額', byCode['1307'].normal_balance === 'credit' && byCode['1307'].category === 'asset');
+
+console.log('成員與角色');
+check('管理員新增會計', (await call('POST', `/api/orgs/${org}/members`, adminT, { email: 'acc@mail.thvs.tp.edu.tw', role: 'accountant' })).status === 201);
+check('管理員新增檢視者', (await call('POST', `/api/orgs/${org}/members`, adminT, { email: 'VIEW@mail.thvs.tp.edu.tw', role: 'viewer' })).status === 201);
+check('不能加入別的網域', (await call('POST', `/api/orgs/${org}/members`, adminT, { email: 'x@gmail.com', role: 'viewer' })).status === 400);
+check('重複加入 → 409', (await call('POST', `/api/orgs/${org}/members`, adminT, { email: 'acc@mail.thvs.tp.edu.tw', role: 'viewer' })).status === 409);
+check('會計不能管理成員', (await call('GET', `/api/orgs/${org}/members`, accT)).status === 403);
+const adminId = (await call('GET', '/api/me', adminT)).data.user.id;
+check('不能停用最後一位管理員', (await call('PATCH', `/api/orgs/${org}/members/${adminId}`, adminT, { role: 'viewer' })).status === 400);
+check('同 email 但不同登入身分 → 403', (await call('GET', '/api/me', await token('admin@mail.thvs.tp.edu.tw', { uid: 'impostor' }))).status === 403);
+
+console.log('學校之間的資料隔離');
+check('A 校管理員看不到 B 校科目', (await call('GET', `/api/orgs/${other}/accounts`, adminT)).status === 403);
+check('A 校管理員看不到 B 校資料', (await call('GET', `/api/orgs/${other}`, adminT)).status === 403);
+const meAdmin = (await call('GET', '/api/me', adminT)).data;
+check('/api/me 只列出自己的學校', meAdmin.orgs.length === 1 && meAdmin.orgs[0].id === org);
+check('B 校科目 id 不能從 A 校修改', (await call('PATCH', `/api/orgs/${org}/accounts/${
+  (await call('GET', `/api/orgs/${other}/accounts`, sa)).data[5].id}`, adminT, { name: 'hack' })).status === 404);
+
+console.log('科目維護');
+check('檢視者可以看科目', (await call('GET', `/api/orgs/${org}/accounts`, viewT)).status === 200);
+check('檢視者不能新增科目', (await call('POST', `/api/orgs/${org}/accounts`, viewT, { code: '110201', name: 'x', parent_id: byCode['1102'].id })).status === 403);
+const newAcc = await call('POST', `/api/orgs/${org}/accounts`, accT, { code: '110201', name: '台灣銀行活存', parent_id: byCode['1102'].id });
+check('會計新增子科目', newAcc.status === 201 && newAcc.data.level === 4 && newAcc.data.category === 'asset', newAcc);
+const after = Object.fromEntries((await call('GET', `/api/orgs/${org}/accounts`, accT)).data.map((a) => [a.code, a]));
+check('上層 1102 自動變成統制科目', after['1102'].is_postable === 0);
+check('代碼前綴不符被擋', (await call('POST', `/api/orgs/${org}/accounts`, accT, { code: '2199', name: 'x', parent_id: byCode['1102'].id })).status === 400);
+check('代碼重複被擋', (await call('POST', `/api/orgs/${org}/accounts`, accT, { code: '110201', name: 'x', parent_id: byCode['1102'].id })).status === 409);
+check('不能改代碼', (await call('PATCH', `/api/orgs/${org}/accounts/${newAcc.data.id}`, accT, { code: '110299' })).status === 400);
+check('有子科目時不能停用上層', (await call('PATCH', `/api/orgs/${org}/accounts/${byCode['1102'].id}`, accT, { is_active: false })).status === 400);
+check('可以停用明細科目', (await call('PATCH', `/api/orgs/${org}/accounts/${newAcc.data.id}`, accT, { is_active: false })).status === 200);
+check('五大類不能停用', (await call('PATCH', `/api/orgs/${org}/accounts/${byCode['5'].id}`, sa, { is_active: false })).status === 400);
+check('學校管理員不能改允許網域', (await call('PATCH', `/api/orgs/${org}`, adminT, { allowed_domains: 'gmail.com' })).status === 403);
+
+console.log('稽核紀錄');
+const audit = await call('GET', `/api/orgs/${org}/audit`, adminT);
+check('每個動作都有紀錄', audit.status === 200 && audit.data.length >= 7, audit.data.length);
+check('紀錄記下操作者', audit.data.some((r) => r.actor_email === 'acc@mail.thvs.tp.edu.tw' && r.entity === 'account'));
+check('檢視者不能看稽核紀錄', (await call('GET', `/api/orgs/${org}/audit`, viewT)).status === 403);
+let blocked = false;
+try { await env.DB.prepare('UPDATE audit_log SET action = ?').bind('x').run(); } catch { blocked = true; }
+check('資料庫層禁止修改稽核紀錄', blocked);
+blocked = false;
+try { await env.DB.prepare('DELETE FROM accounts WHERE id = ?').bind(newAcc.data.id).run(); } catch { blocked = true; }
+check('資料庫層禁止刪除科目', blocked);
+
+console.log('傳票：草稿與送審');
+const cashT = await token('cash@mail.thvs.tp.edu.tw');
+const apprT = await token('appr@mail.thvs.tp.edu.tw');
+await call('POST', `/api/orgs/${org}/members`, adminT, { email: 'cash@mail.thvs.tp.edu.tw', role: 'cashier' });
+await call('POST', `/api/orgs/${org}/members`, adminT, { email: 'appr@mail.thvs.tp.edu.tw', role: 'approver' });
+const C = byCode; const V = `/api/orgs/${org}/vouchers`;
+const tuition = { voucher_type: 'receipt', voucher_date: '2026-09-05', description: '收一年級學費', counterparty: '學生家長',
+  lines: [{ account_id: C['1101'].id, debit: 50000 }, { account_id: C['4101'].id, credit: 50000, memo: '一年甲班' }] };
+check('檢視者不能製票', (await call('POST', V, viewT, tuition)).status === 403);
+check('主管不能製票', (await call('POST', V, apprT, tuition)).status === 403);
+check('統制科目不能記帳', (await call('POST', V, cashT, { ...tuition, lines: [{ account_id: C['11'].id, debit: 1 }, { account_id: C['4101'].id, credit: 1 }] })).status === 400);
+check('停用科目不能記帳', (await call('POST', V, cashT, { ...tuition, lines: [{ account_id: newAcc.data.id, debit: 1 }, { account_id: C['4101'].id, credit: 1 }] })).status === 400);
+check('B 校科目不能用在 A 校傳票', (await call('POST', V, cashT, { ...tuition, lines: [{ account_id: (await call('GET', `/api/orgs/${other}/accounts`, sa)).data.find((a) => a.code === '1101').id, debit: 1 }, { account_id: C['4101'].id, credit: 1 }] })).status === 400);
+check('同一行借貸都填被擋', (await call('POST', V, cashT, { ...tuition, lines: [{ account_id: C['1101'].id, debit: 5, credit: 5 }] })).status === 400);
+check('小數金額被擋', (await call('POST', V, cashT, { ...tuition, lines: [{ account_id: C['1101'].id, debit: 10.5 }] })).status === 400);
+check('不存在的日期被擋', (await call('POST', V, cashT, { ...tuition, voucher_date: '2026-02-30' })).status === 400);
+const d1 = await call('POST', V, cashT, { ...tuition, lines: [{ account_id: C['1101'].id, debit: 50000 }, { account_id: C['4101'].id, credit: 48000 }] });
+check('出納可以存不平衡的草稿', d1.status === 201 && d1.data.status === 'draft' && d1.data.number === null, d1);
+check('學年度計算正確（2026/9 → 115 學年度）', d1.data.fiscal_year === 115);
+const s1 = await call('POST', `${V}/${d1.data.id}/submit`, cashT, {});
+check('借貸不平衡不能送審', s1.status === 400 && s1.data.error.includes('相差 2,000'), s1);
+const u1 = await call('PATCH', `${V}/${d1.data.id}`, accT, { lines: tuition.lines });
+check('會計可以修改草稿', u1.status === 200 && u1.data.total === 50000 && u1.data.lines.length === 2, u1);
+check('收入傳票有借記現金，不出現提醒', u1.data.warnings.length === 0);
+check('出納送審', (await call('POST', `${V}/${d1.data.id}/submit`, cashT, {})).data.status === 'submitted');
+check('送審後不能修改', (await call('PATCH', `${V}/${d1.data.id}`, cashT, { description: 'x' })).status === 409);
+
+console.log('傳票：核准過帳');
+check('出納不能過帳', (await call('POST', `${V}/${d1.data.id}/post`, cashT, {})).status === 403);
+const rj = await call('POST', `${V}/${d1.data.id}/reject`, apprT, { reason: '請附收據' });
+check('主管退回，傳票回到草稿並記下原因', rj.data.status === 'draft' && rj.data.reject_reason === '請附收據', rj);
+await call('POST', `${V}/${d1.data.id}/submit`, cashT, {});
+const myOwn = await call('POST', V, adminT, { ...tuition, description: '管理員自己製票' });
+await call('POST', `${V}/${myOwn.data.id}/submit`, adminT, {});
+check('製票人不能核准自己的傳票', (await call('POST', `${V}/${myOwn.data.id}/post`, adminT, {})).status === 403);
+const p1 = await call('POST', `${V}/${d1.data.id}/post`, apprT, {});
+check('主管核准過帳並產生編號', p1.status === 200 && p1.data.status === 'posted' && p1.data.number === '115-收-00001', p1.data);
+check('重複過帳被擋', (await call('POST', `${V}/${d1.data.id}/post`, apprT, {})).status === 409);
+const gl = (await env.DB.prepare('SELECT SUM(debit) d, SUM(credit) c, COUNT(*) n FROM gl_entries WHERE voucher_id = ?').bind(d1.data.id).first());
+check('總分類帳寫入兩筆且借貸平衡', gl.n === 2 && gl.d === 50000 && gl.c === 50000, gl);
+const p2 = await call('POST', `${V}/${myOwn.data.id}/post`, apprT, {});
+check('同類傳票連號', p2.data.number === '115-收-00002', p2.data);
+const pay = await call('POST', V, cashT, { voucher_type: 'payment', voucher_date: '2027-07-31', description: '付水電費',
+  lines: [{ account_id: C['1101'].id, debit: 3000 }, { account_id: C['2104'].id, credit: 3000 }] });
+check('支出傳票沒貸記現金會提醒', pay.data.warnings.length === 1);
+await call('POST', `${V}/${pay.data.id}/submit`, cashT, {});
+check('不同種類各自編號（2027/7 仍是 115 學年度）', (await call('POST', `${V}/${pay.data.id}/post`, apprT, {})).data.number === '115-支-00001');
+
+console.log('傳票：不可竄改與沖銷');
+check('已過帳不能修改', (await call('PATCH', `${V}/${d1.data.id}`, accT, { description: '改看看' })).status === 409);
+check('已過帳不能作廢', (await call('POST', `${V}/${d1.data.id}/void`, accT, { reason: 'x' })).status === 409);
+const dbBlock = async (sql, ...args) => { try { await env.DB.prepare(sql).bind(...args).run(); return false; } catch { return true; } };
+check('資料庫層禁止改已過帳傳票的金額', await dbBlock('UPDATE vouchers SET total = 1 WHERE id = ?', d1.data.id));
+check('資料庫層禁止改已過帳傳票的分錄', await dbBlock('UPDATE voucher_lines SET debit = 1 WHERE voucher_id = ?', d1.data.id));
+check('資料庫層禁止刪除傳票', await dbBlock('DELETE FROM vouchers WHERE id = ?', d1.data.id));
+check('資料庫層禁止修改總分類帳', await dbBlock('UPDATE gl_entries SET debit = 0'));
+check('資料庫層禁止刪除總分類帳', await dbBlock('DELETE FROM gl_entries'));
+check('資料庫層禁止草稿直接寫入總分類帳', await dbBlock(
+  `INSERT INTO gl_entries (org_id, voucher_id, voucher_line_id, account_id, entry_date, fiscal_year, debit) VALUES (?,?,?,?,?,?,?)`,
+  org, pay.data.id, 'fake', C['1101'].id, '2026-01-01', 115, 1));
+check('會計不能沖銷', (await call('POST', `${V}/${d1.data.id}/reverse`, accT, { reason: '金額錯誤' })).status === 403);
+check('沖銷必須寫原因', (await call('POST', `${V}/${d1.data.id}/reverse`, apprT, {})).status === 400);
+const rv = await call('POST', `${V}/${d1.data.id}/reverse`, apprT, { reason: '金額錯誤', voucher_date: '2026-09-10' });
+check('沖銷產生借貸相反的新傳票', rv.status === 200 && rv.data.reversal.status === 'posted'
+  && rv.data.reversal.lines[0].credit === 50000 && rv.data.reversal.lines[1].debit === 50000 && rv.data.reversal.reversal_of_id === d1.data.id, rv.data);
+check('原傳票標記為已沖銷', rv.data.original.status === 'reversed' && rv.data.original.reversed_by_number === rv.data.reversal.number);
+check('沖銷傳票也編號', rv.data.reversal.number === '115-收-00003');
+check('不能重複沖銷', (await call('POST', `${V}/${d1.data.id}/reverse`, apprT, { reason: 'again' })).status === 409);
+check('沖銷傳票不能再沖銷', (await call('POST', `${V}/${rv.data.reversal.id}/reverse`, apprT, { reason: 'x' })).status === 409);
+const bal = await env.DB.prepare('SELECT SUM(debit) - SUM(credit) AS b FROM gl_entries WHERE account_id = ?').bind(C['4101'].id).first();
+check('沖銷後學費收入只剩第二張（50,000）', bal.b === -50000, bal);
+check('資料庫層禁止把已沖銷改回已過帳', await dbBlock(`UPDATE vouchers SET status='posted', reversed_by_id=NULL WHERE id = ?`, d1.data.id));
+
+console.log('傳票：作廢、查詢與隔離');
+const dv = await call('POST', V, cashT, { ...tuition, description: '打錯的草稿' });
+check('草稿作廢需要原因', (await call('POST', `${V}/${dv.data.id}/void`, cashT, {})).status === 400);
+check('草稿可以作廢', (await call('POST', `${V}/${dv.data.id}/void`, cashT, { reason: '重複輸入' })).data.status === 'void');
+check('作廢後不能送審', (await call('POST', `${V}/${dv.data.id}/submit`, cashT, {})).status === 409);
+const lst = await call('GET', `${V}?status=posted,reversed`, viewT);
+check('檢視者可以查傳票', lst.status === 200 && lst.data.length === 4, lst.data.length);
+check('可以用摘要搜尋', (await call('GET', `${V}?q=水電`, viewT)).data.length === 1);
+check('A 校看不到 B 校傳票', (await call('GET', `/api/orgs/${other}/vouchers`, accT)).status === 403);
+check('換學校網址讀不到別校傳票', (await call('GET', `/api/orgs/${other}/vouchers/${d1.data.id}`, sa)).status === 404);
+const det = await call('GET', `${V}/${d1.data.id}`, viewT);
+check('傳票歷程完整（新增、修改、送審、退回、送審、過帳、沖銷）',
+  det.data.history.map((h) => h.action).join(',') === 'create,update,submit,reject,submit,post,reverse', det.data.history.map((h) => h.action));
+
+console.log('科目與傳票的連動');
+check('用過的科目不能再加子科目', (await call('POST', `/api/orgs/${org}/accounts`, accT, { code: '410101', name: 'x', parent_id: C['4101'].id })).status === 400);
+check('用過的科目不能改成統制科目', (await call('PATCH', `/api/orgs/${org}/accounts/${C['2104'].id}`, accT, { is_postable: false })).status === 400);
+check('有餘額的科目不能停用', (await call('PATCH', `/api/orgs/${org}/accounts/${C['1101'].id}`, accT, { is_active: false })).status === 400);
+check('可以關閉「製票人不得核准」', (await call('PATCH', `/api/orgs/${org}`, adminT, { require_separate_approver: false })).data.require_separate_approver === 0);
+const solo = await call('POST', V, adminT, { ...tuition, voucher_type: 'transfer', lines: [{ account_id: C['2104'].id, debit: 100 }, { account_id: C['2103'].id, credit: 100 }] });
+await call('POST', `${V}/${solo.data.id}/submit`, adminT, {});
+check('關閉後管理員可以核准自己的傳票', (await call('POST', `${V}/${solo.data.id}/post`, adminT, {})).data.number === '115-轉-00001');
+
+console.log('同時操作');
+const race = await call('POST', V, cashT, { ...tuition, description: '同時核准測試' });
+await call('POST', `${V}/${race.data.id}/submit`, cashT, {});
+const posts = await Promise.all([call('POST', `${V}/${race.data.id}/post`, apprT, {}), call('POST', `${V}/${race.data.id}/post`, adminT, {})]);
+const glRace = await env.DB.prepare('SELECT COUNT(*) n FROM gl_entries WHERE voucher_id = ?').bind(race.data.id).first();
+check('兩人同時核准，只會過帳一次', posts.filter((r) => r.status === 200).length === 1 && glRace.n === 2, posts.map((r) => r.status));
+const revs = await Promise.all([call('POST', `${V}/${race.data.id}/reverse`, apprT, { reason: 'a' }), call('POST', `${V}/${race.data.id}/reverse`, adminT, { reason: 'b' })]);
+const nRev = await env.DB.prepare('SELECT COUNT(*) n FROM vouchers WHERE reversal_of_id = ?').bind(race.data.id).first();
+check('兩人同時沖銷，只會沖銷一次', revs.filter((r) => r.status === 200).length === 1 && nRev.n === 1, revs.map((r) => [r.status, r.data.error]));
+
+console.log('報表');
+const old = await call('POST', V, adminT, { voucher_type: 'receipt', voucher_date: '2026-03-02', description: '上學年度的雜費收入',
+  lines: [{ account_id: C['1101'].id, debit: 7000 }, { account_id: C['4102'].id, credit: 7000 }] });
+await call('POST', `${V}/${old.data.id}/submit`, adminT, {});
+check('上學年度傳票編號（114）', (await call('POST', `${V}/${old.data.id}/post`, adminT, {})).data.number === '114-收-00001');
+const RP = `/api/orgs/${org}/reports`;
+const fys = await call('GET', `${RP}/fiscal-years`, viewT);
+const y115 = fys.data.years.find((y) => y.fiscal_year === 115);
+check('學年度清單與起訖日期正確', y115 && y115.from === '2026-08-01' && y115.to === '2027-07-31' && fys.data.years.some((y) => y.fiscal_year === 114), fys.data);
+const tb = await call('GET', `${RP}/trial-balance?from=2026-08-01&to=2027-07-31`, viewT);
+check('檢視者可以看試算表', tb.status === 200, tb.data);
+const T = Object.fromEntries(tb.data.rows.filter((r) => r.id).map((r) => [r.code, r]));
+check('試算表借貸平衡', tb.data.balanced && tb.data.totals.closing_debit === tb.data.totals.closing_credit, tb.data.totals);
+check('資產科目期初延續上學年度（現金期初 7,000）', T['1101'].opening === 7000, T['1101']);
+check('收益科目每學年度重新起算（雜費期初 0）', T['4102'].opening === 0 && T['4102'].closing === 0, T['4102']);
+const virt = tb.data.rows.find((r) => r.is_virtual);
+check('上學年度收支差額列為累計餘絀', virt && virt.closing === -7000, virt);
+check('沖銷後學費收入期末 = 貸方 50,000', T['4101'].closing === -50000, T['4101']);
+const kids41 = tb.data.rows.filter((r) => r.parent_id === T['41'].id).reduce((t, r) => t + r.closing, 0);
+check('統制科目 = 子科目合計', T['41'].closing === kids41 && T['4'].closing === tb.data.rows.filter((r) => r.parent_id === T['4'].id).reduce((t, r) => t + r.closing, 0));
+check('跨學年度的區間被擋', (await call('GET', `${RP}/trial-balance?from=2026-03-01&to=2026-09-30`, viewT)).status === 400);
+check('日期錯誤被擋', (await call('GET', `${RP}/trial-balance?from=2026-02-30&to=2026-09-30`, viewT)).status === 400);
+const tbMid = await call('GET', `${RP}/trial-balance?from=2026-09-06&to=2026-09-30`, viewT);
+check('期中區間的試算表也平衡', tbMid.data.balanced, tbMid.data.totals);
+const lg = await call('GET', `${RP}/ledger?account_id=${C['1101'].id}&from=2026-08-01&to=2027-07-31`, viewT);
+check('總分類帳期初、期末和試算表一致', lg.status === 200 && lg.data.opening === 7000 && lg.data.closing === T['1101'].closing, [lg.data.opening, lg.data.closing, T['1101'].closing]);
+check('總分類帳逐筆餘額正確', lg.data.entries.at(-1).balance === lg.data.closing && lg.data.entries.every((e) => e.number));
+const lg11 = await call('GET', `${RP}/ledger?account_id=${C['21'].id}&from=2026-08-01&to=2027-07-31`, viewT);
+check('統制科目的總分類帳包含所有子科目', lg11.data.closing === T['21'].closing && new Set(lg11.data.entries.map((e) => e.code)).size >= 2, lg11.data.closing);
+const lgMid = await call('GET', `${RP}/ledger?account_id=${C['4101'].id}&from=2026-09-06&to=2027-07-31`, viewT);
+check('收益科目期中查詢的期初只算本學年度', lgMid.data.opening === T['4101'].closing - lgMid.data.debit + lgMid.data.credit, lgMid.data);
+const jn = await call('GET', `${RP}/journal?from=2026-08-01&to=2027-07-31`, viewT);
+check('日記帳借貸合計相等', jn.status === 200 && jn.data.debit === jn.data.credit && jn.data.debit > 0, [jn.data.debit, jn.data.credit]);
+check('日記帳包含沖銷傳票、不含草稿', jn.data.vouchers.some((v) => v.reversal_of_id) && jn.data.vouchers.every((v) => ['posted', 'reversed'].includes(v.status)));
+check('日記帳依日期排序', jn.data.vouchers.every((v, i, a) => !i || a[i - 1].voucher_date <= v.voucher_date));
+check('日記帳金額等於試算表本期發生額', jn.data.debit === tb.data.totals.debit);
+check('A 校看不到 B 校報表', (await call('GET', `/api/orgs/${other}/reports/trial-balance?from=2026-08-01&to=2027-07-31`, accT)).status === 403);
+check('不能查別校的科目明細', (await call('GET', `${RP}/ledger?account_id=${(await call('GET', `/api/orgs/${other}/accounts`, sa)).data[3].id}&from=2026-08-01&to=2027-07-31`, viewT)).status === 400);
+
+await dispose();
+console.log(`\n通過 ${pass} 項，失敗 ${fail} 項`);
+process.exit(fail ? 1 : 0);

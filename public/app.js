@@ -1,0 +1,697 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged,
+} from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js';
+
+// ---------- 小工具 ----------
+const $ = (id) => document.getElementById(id);
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (v === true) el.setAttribute(k, '');
+    else el.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+function toast(msg, bad = false) {
+  const t = $('toast'); t.textContent = msg; t.className = 'toast' + (bad ? ' bad' : ''); t.hidden = false;
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 3200);
+}
+const fmtTime = (s) => (s ? new Date(s).toLocaleString('zh-TW', { hour12: false }) : '—');
+
+const CATEGORY = { asset: '資產', liability: '負債', equity: '淨值', revenue: '收益', expense: '成本與費用' };
+const NORMAL = { debit: '借', credit: '貸' };
+const ACTION = { create: '新增', update: '修改', seed: '套用範本', submit: '送審', reject: '退回', post: '核准過帳', void: '作廢', reverse: '沖銷' };
+const FIELD = { name: '名稱', description: '說明', normal_balance: '正常餘額', is_postable: '明細／統制', is_active: '啟用狀態' };
+const ENTITY = { org: '學校', membership: '成員', account: '科目', accounts: '科目表', voucher: '傳票' };
+const CAN = {
+  write: ['admin', 'accountant'], vwrite: ['admin', 'accountant', 'cashier'], approve: ['admin', 'approver'], members: ['admin'], audit: ['admin', 'accountant', 'approver'], settings: ['admin'],
+};
+
+const state = { auth: null, me: null, orgId: localStorage.getItem('orgId'), role: null, tab: 'vouchers', voucher: null, vfilter: 'open', vq: '', accounts: [], expanded: new Set(), showInactive: false, q: '' };
+
+async function api(method, path, body) {
+  const token = await state.auth.currentUser.getIdToken();
+  const res = await fetch(path, {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { const e = new Error(data.error || `錯誤 ${res.status}`); e.status = res.status; throw e; }
+  return data;
+}
+
+// ---------- 對話框 ----------
+function dialog(title, fields, onSubmit, okText = '儲存') {
+  const dlg = $('dlg');
+  $('dlg-title').textContent = title;
+  $('dlg-ok').textContent = okText;
+  const body = $('dlg-body'); body.replaceChildren();
+  const inputs = {};
+  for (const f of fields) {
+    let input;
+    if (f.type === 'select') {
+      input = h('select', { name: f.name }, f.options.map(([v, l]) => h('option', { value: v, selected: v === f.value }, l)));
+    } else if (f.type === 'checkbox') {
+      input = h('input', { type: 'checkbox', name: f.name, checked: !!f.value });
+    } else if (f.type === 'static') {
+      input = h('div', { class: 'static' }, f.value);
+    } else {
+      input = h('input', { type: f.type || 'text', name: f.name, value: f.value ?? '', required: f.required, placeholder: f.placeholder || '', inputmode: f.inputmode });
+    }
+    inputs[f.name] = input;
+    body.append(h('label', { class: 'field' + (f.type === 'checkbox' ? ' check' : '') },
+      f.type === 'checkbox' ? [input, h('span', {}, f.label)] : [h('span', {}, f.label), input],
+      f.hint ? h('small', { class: 'muted' }, f.hint) : null));
+  }
+  $('dlg-error').hidden = true;
+  const form = $('dlg-form');
+  form.onsubmit = async (e) => {
+    if (e.submitter?.value !== 'ok') return;
+    e.preventDefault();
+    const vals = {};
+    for (const [k, el] of Object.entries(inputs)) {
+      if (el.tagName === 'DIV') continue;
+      vals[k] = el.type === 'checkbox' ? el.checked : el.value.trim();
+    }
+    $('dlg-ok').disabled = true;
+    try { await onSubmit(vals); dlg.close(); }
+    catch (err) { $('dlg-error').textContent = err.message; $('dlg-error').hidden = false; }
+    finally { $('dlg-ok').disabled = false; }
+  };
+  dlg.showModal();
+}
+
+// ---------- 主畫面 ----------
+async function loadMe() {
+  state.me = await api('GET', '/api/me');
+  $('me').textContent = state.me.user.email + (state.me.user.is_super_admin ? '（平台管理員）' : '');
+  const sel = $('org-select'); sel.replaceChildren();
+  for (const o of state.me.orgs) sel.append(h('option', { value: o.id }, o.short_name || o.name));
+  if (!state.me.orgs.some((o) => o.id === state.orgId)) state.orgId = state.me.orgs[0]?.id || null;
+  sel.value = state.orgId || '';
+  sel.hidden = !state.me.orgs.length;
+  sel.onchange = () => { state.voucher = null; state.report = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
+}
+
+function renderTabs() {
+  const org = state.me.orgs.find((o) => o.id === state.orgId);
+  state.role = org?.role || null;
+  const tabs = [];
+  if (org) {
+    tabs.push(['vouchers', '傳票']);
+    tabs.push(['reports', '報表']);
+    tabs.push(['accounts', '會計科目']);
+    if (CAN.members.includes(state.role)) tabs.push(['members', '成員與權限']);
+    if (CAN.audit.includes(state.role)) tabs.push(['audit', '稽核紀錄']);
+    if (CAN.settings.includes(state.role)) tabs.push(['settings', '學校設定']);
+  }
+  if (state.me.user.is_super_admin) tabs.push(['orgs', '所有學校']);
+  if (!tabs.some(([k]) => k === state.tab)) state.tab = tabs[0]?.[0];
+  $('tabs').replaceChildren(...tabs.map(([k, l]) =>
+    h('button', { class: 'tab' + (k === state.tab ? ' on' : ''), onclick: () => { state.tab = k; state.voucher = null; render(); } }, l)));
+  if (org) $('tabs').append(h('span', { class: 'role-chip' }, '我的角色：' + state.me.roles[state.role]));
+}
+
+async function render() {
+  renderTabs();
+  const view = $('view');
+  view.replaceChildren(h('p', { class: 'muted' }, '載入中…'));
+  try {
+    if (!state.tab) return view.replaceChildren(h('div', { class: 'empty' }, h('h2', {}, '尚未加入任何學校'), h('p', { class: 'muted' }, '請聯絡學校的系統管理員把你的帳號加入名單。')));
+    const fn = { vouchers: viewVouchers, reports: viewReports, accounts: viewAccounts, members: viewMembers, audit: viewAudit, settings: viewSettings, orgs: viewOrgs }[state.tab];
+    view.replaceChildren(await fn());
+  } catch (err) {
+    view.replaceChildren(h('p', { class: 'error' }, err.message));
+  }
+}
+
+// ---------- 會計科目 ----------
+async function viewAccounts() {
+  state.accounts = await api('GET', `/api/orgs/${state.orgId}/accounts`);
+  if (!state.expanded.size) state.accounts.filter((a) => a.level <= 1).forEach((a) => state.expanded.add(a.id));
+  const canWrite = CAN.write.includes(state.role);
+  const wrap = h('section', {});
+  const tableHost = h('div', { class: 'table-wrap' });
+
+  const bar = h('div', { class: 'toolbar' },
+    h('input', { type: 'search', placeholder: '搜尋代碼或名稱', value: state.q, oninput: (e) => { state.q = e.target.value.trim(); draw(); } }),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: state.showInactive, onchange: (e) => { state.showInactive = e.target.checked; draw(); } }), h('span', {}, '顯示已停用')),
+    h('div', { class: 'spacer' }),
+    h('button', { class: 'btn ghost', onclick: () => { state.accounts.forEach((a) => state.expanded.add(a.id)); draw(); } }, '全部展開'),
+    h('button', { class: 'btn ghost', onclick: () => { state.expanded.clear(); draw(); } }, '全部收合'),
+  );
+
+  function draw() {
+    const kids = {};
+    for (const a of state.accounts) (kids[a.parent_id || 'root'] ||= []).push(a);
+    const q = state.q.toLowerCase();
+    const rows = [];
+    const visible = (a) => state.showInactive || a.is_active;
+    if (q) {
+      for (const a of state.accounts) if (visible(a) && (a.code.includes(q) || a.name.toLowerCase().includes(q))) rows.push(a);
+    } else {
+      const walk = (pid) => { for (const a of kids[pid] || []) { if (!visible(a)) continue; rows.push(a); if (state.expanded.has(a.id)) walk(a.id); } };
+      walk('root');
+    }
+    const tbody = h('tbody', {}, rows.map((a) => {
+      const hasKids = (kids[a.id] || []).length > 0;
+      const open = state.expanded.has(a.id);
+      return h('tr', { class: (a.is_active ? '' : 'inactive ') + (a.level === 1 ? 'lvl1' : '') },
+        h('td', { class: 'code' }, h('span', { style: `padding-left:${q ? 0 : (a.level - 1) * 18}px` },
+          hasKids && !q ? h('button', { class: 'twisty', 'aria-label': open ? '收合' : '展開', onclick: () => { open ? state.expanded.delete(a.id) : state.expanded.add(a.id); draw(); } }, open ? '▾' : '▸') : h('span', { class: 'twisty-pad' }),
+          a.code)),
+        h('td', {}, a.name, a.description ? h('div', { class: 'desc' }, a.description) : null),
+        h('td', {}, CATEGORY[a.category]),
+        h('td', { class: 'center' }, NORMAL[a.normal_balance]),
+        h('td', {}, a.is_postable ? h('span', { class: 'pill ok' }, '明細（可記帳）') : h('span', { class: 'pill' }, '統制')),
+        h('td', {}, a.is_active ? '' : h('span', { class: 'pill off' }, '已停用')),
+        h('td', { class: 'actions' }, canWrite ? [
+          a.is_active ? h('button', { class: 'link', onclick: () => addChild(a) }, '新增子科目') : null,
+          h('button', { class: 'link', onclick: () => editAccount(a) }, '編輯'),
+        ] : null));
+    }));
+    tableHost.replaceChildren(h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['代碼', '名稱', '類別', '餘額', '性質', '狀態', ''].map((t) => h('th', {}, t)))), tbody));
+    if (!rows.length) tableHost.append(h('p', { class: 'muted pad' }, '沒有符合的科目'));
+  }
+
+  function suggestCode(parent) {
+    const sibs = state.accounts.filter((a) => a.parent_id === parent.id).map((a) => a.code);
+    const len = parent.code.length >= 4 ? parent.code.length + 2 : parent.code.length + (parent.level === 1 ? 1 : 2);
+    for (let i = 1; i < 100; i++) {
+      const c = parent.code + String(i).padStart(len - parent.code.length, '0');
+      if (!sibs.includes(c) && !state.accounts.some((a) => a.code === c)) return c;
+    }
+    return parent.code;
+  }
+
+  function addChild(parent) {
+    dialog(`在「${parent.code} ${parent.name}」下新增科目`, [
+      { name: 'code', label: '科目代碼', value: suggestCode(parent), required: true, inputmode: 'numeric', hint: `需以 ${parent.code} 開頭` },
+      { name: 'name', label: '科目名稱', required: true },
+      { name: 'normal_balance', label: '正常餘額', type: 'select', value: parent.normal_balance, options: [['debit', '借方'], ['credit', '貸方']] },
+      { name: 'is_postable', label: '明細科目（可直接記帳）', type: 'checkbox', value: true },
+      { name: 'description', label: '說明（選填）' },
+    ], async (v) => {
+      const acc = await api('POST', `/api/orgs/${state.orgId}/accounts`, { ...v, parent_id: parent.id });
+      state.expanded.add(parent.id);
+      toast(`已新增 ${acc.code} ${acc.name}`);
+      render();
+    }, '新增');
+  }
+
+  function editAccount(a) {
+    dialog(`編輯科目 ${a.code}`, [
+      { name: '_code', label: '科目代碼', type: 'static', value: `${a.code}（建立後不能修改）` },
+      { name: 'name', label: '科目名稱', value: a.name, required: true },
+      { name: 'normal_balance', label: '正常餘額', type: 'select', value: a.normal_balance, options: [['debit', '借方'], ['credit', '貸方']] },
+      { name: 'is_postable', label: '明細科目（可直接記帳）', type: 'checkbox', value: a.is_postable },
+      { name: 'is_active', label: '啟用中', type: 'checkbox', value: a.is_active, hint: '科目不能刪除，不用的科目請停用' },
+      { name: 'description', label: '說明（選填）', value: a.description || '' },
+    ], async (v) => {
+      delete v._code;
+      await api('PATCH', `/api/orgs/${state.orgId}/accounts/${a.id}`, v);
+      toast('已儲存');
+      render();
+    });
+  }
+
+  draw();
+  const total = state.accounts.filter((a) => a.is_active).length;
+  wrap.append(h('div', { class: 'page-head' }, h('h2', {}, '會計科目表'), h('span', { class: 'muted' }, `啟用中 ${total} 個科目`)), bar, tableHost);
+  return wrap;
+}
+
+// ---------- 傳票 ----------
+const VTYPE = { receipt: '收入傳票', payment: '支出傳票', transfer: '轉帳傳票' };
+const VSTATUS = { draft: ['草稿', ''], submitted: ['待核准', 'warn'], posted: ['已過帳', 'ok'], reversed: ['已沖銷', 'off'], void: ['已作廢', 'off'] };
+const money = (n) => (n || n === 0 ? Number(n).toLocaleString('zh-TW') : '');
+const parseMoney = (s) => { const t = String(s || '').replace(/[,\s]/g, ''); return t === '' ? 0 : Number(t); };
+const today = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+const statusPill = (st) => h('span', { class: 'pill ' + VSTATUS[st][1] }, VSTATUS[st][0]);
+const VFILTERS = [['open', '處理中', 'draft,submitted'], ['submitted', '待核准', 'submitted'], ['posted', '已入帳', 'posted,reversed'], ['all', '全部', '']];
+
+function askReason(title, label, okText, fn) {
+  dialog(title, [{ name: 'reason', label, required: true }], (v) => fn(v.reason), okText);
+}
+
+async function viewVouchers() {
+  if (state.voucher?.mode === 'edit') return voucherEditor(state.voucher);
+  if (state.voucher?.id) return voucherDetail(state.voucher.id);
+  const f = VFILTERS.find((x) => x[0] === state.vfilter) || VFILTERS[0];
+  const qs = new URLSearchParams(); if (f[2]) qs.set('status', f[2]); if (state.vq) qs.set('q', state.vq);
+  const rows = await api('GET', `/api/orgs/${state.orgId}/vouchers?${qs}`);
+  const canWrite = CAN.vwrite.includes(state.role);
+  const search = h('input', { type: 'search', placeholder: '搜尋傳票號碼、摘要、對象', value: state.vq,
+    onkeydown: (e) => { if (e.key === 'Enter') { state.vq = e.target.value.trim(); render(); } } });
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, '傳票'), h('div', { class: 'spacer' }),
+      canWrite ? h('button', { class: 'btn primary', onclick: () => { state.voucher = { mode: 'edit' }; render(); } }, '＋ 新增傳票') : null),
+    h('div', { class: 'toolbar' },
+      h('div', { class: 'seg' }, VFILTERS.map(([k, l]) => h('button', { class: k === f[0] ? 'on' : '', onclick: () => { state.vfilter = k; render(); } }, l))),
+      search, h('button', { class: 'btn ghost', onclick: () => { state.vq = search.value.trim(); render(); } }, '搜尋')),
+    rows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'grid click' },
+      h('thead', {}, h('tr', {}, ['日期', '號碼', '種類', '摘要', '對象', h('span', { class: 'num' }, '金額'), '狀態', '製票人'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, rows.map((v) => h('tr', { tabindex: 0, onclick: () => { state.voucher = { id: v.id }; render(); }, onkeydown: (e) => { if (e.key === 'Enter') { state.voucher = { id: v.id }; render(); } } },
+        h('td', { class: 'nowrap' }, v.voucher_date), h('td', { class: 'code' }, v.number || h('span', { class: 'muted' }, '（未編號）')),
+        h('td', { class: 'nowrap' }, VTYPE[v.voucher_type]),
+        h('td', {}, v.description, v.reversal_of_id ? h('span', { class: 'pill tiny' }, '沖銷') : null),
+        h('td', {}, v.counterparty || ''), h('td', { class: 'num' }, money(v.total)), h('td', {}, statusPill(v.status)),
+        h('td', { class: 'muted small' }, v.created_by_email.split('@')[0]))))))
+      : h('div', { class: 'empty' }, h('h2', {}, state.vq ? '找不到符合的傳票' : '這裡還沒有傳票'),
+        h('p', { class: 'muted' }, canWrite ? '按右上角「新增傳票」開始記帳。' : '目前沒有需要處理的傳票。')));
+}
+
+async function voucherDetail(id) {
+  const v = await api('GET', `/api/orgs/${state.orgId}/vouchers/${id}`);
+  const back = () => { state.voucher = null; render(); };
+  const act = async (path, body, msg) => {
+    try { const r = await api('POST', `/api/orgs/${state.orgId}/vouchers/${id}/${path}`, body || {}); toast(msg(r)); render(); }
+    catch (err) { toast(err.message, true); throw err; }
+  };
+  const me = state.me.user.id;
+  const canWrite = CAN.vwrite.includes(state.role);
+  const canApprove = CAN.approve.includes(state.role);
+  const btns = [];
+  if (v.status === 'draft' && canWrite) {
+    btns.push(h('button', { class: 'btn', onclick: () => { state.voucher = { mode: 'edit', id, data: v }; render(); } }, '修改'));
+    btns.push(h('button', { class: 'btn', onclick: () => askReason('作廢這張草稿', '作廢原因', '作廢', (reason) => act('void', { reason }, () => '已作廢')) }, '作廢'));
+    btns.push(h('button', { class: 'btn primary', onclick: () => act('submit', {}, () => '已送審，等待主管核准').catch(() => {}) }, '送審'));
+  }
+  if (v.status === 'submitted' && canApprove) {
+    btns.push(h('button', { class: 'btn', onclick: () => askReason('退回傳票', '退回原因（製票人會看到）', '退回', (reason) => act('reject', { reason }, () => '已退回給製票人')) }, '退回'));
+    const self = v.created_by === me || v.submitted_by === me;
+    btns.push(h('button', { class: 'btn primary', title: self ? '依內部控制規定，製票或送審的人不能核准自己的傳票' : '',
+      onclick: () => act('post', {}, (r) => `已過帳，傳票號碼 ${r.number}`).catch(() => {}) }, '核准過帳'));
+  }
+  if (v.status === 'posted' && canApprove && !v.reversal_of_id) {
+    btns.push(h('button', { class: 'btn danger', onclick: () => dialog(`沖銷 ${v.number}`, [
+      { name: '_n', type: 'static', label: '說明', value: '系統會產生一張借貸相反的新傳票並直接過帳，原傳票保留不動、標記為已沖銷。如果要更正，沖銷後再開一張正確的傳票。' },
+      { name: 'reason', label: '沖銷原因', required: true },
+      { name: 'voucher_date', label: '沖銷日期', type: 'date', value: today() },
+    ], (vals) => act('reverse', { reason: vals.reason, voucher_date: vals.voucher_date }, (r) => `已沖銷，新傳票號碼 ${r.reversal.number}`), '確定沖銷') }, '沖銷'));
+  }
+  if (canWrite && v.status !== 'void') {
+    btns.unshift(h('button', { class: 'btn ghost', onclick: () => { state.voucher = { mode: 'edit', copyFrom: v }; render(); } }, '複製為新傳票'));
+  }
+  const link = (vid, num) => h('button', { class: 'link', onclick: () => { state.voucher = { id: vid }; render(); } }, num);
+  const totals = v.lines.reduce((t, l) => [t[0] + l.debit, t[1] + l.credit], [0, 0]);
+  const HIST = { create: '建立', update: '修改', submit: '送審', reject: '退回', post: '核准過帳', void: '作廢', reverse: '被沖銷' };
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: back }, '← 傳票列表')),
+    h('div', { class: 'voucher card' },
+      h('div', { class: 'v-head' },
+        h('div', {}, h('div', { class: 'v-type' }, VTYPE[v.voucher_type]), h('div', { class: 'v-num code' }, v.number || '（過帳後編號）')),
+        h('div', { class: 'spacer' }), statusPill(v.status)),
+      v.reject_reason && v.status === 'draft' ? h('p', { class: 'notice warn' }, `主管退回：${v.reject_reason}`) : null,
+      v.reversal_of_id ? h('p', { class: 'notice' }, '這是沖銷傳票，沖銷 ', link(v.reversal_of_id, v.reversal_of_number)) : null,
+      v.reversed_by_id ? h('p', { class: 'notice' }, '這張傳票已被 ', link(v.reversed_by_id, v.reversed_by_number), ' 沖銷') : null,
+      v.status === 'draft' && v.lines.reduce((t, l) => t + l.debit - l.credit, 0) !== 0
+        ? h('p', { class: 'notice bad' }, `借貸還不平衡（相差 ${money(Math.abs(v.lines.reduce((t, l) => t + l.debit - l.credit, 0)))} 元），請先修改再送審`) : null,
+      ...(v.status === 'draft' || v.status === 'submitted' ? v.warnings.map((w) => h('p', { class: 'notice warn' }, '提醒：' + w)) : []),
+      h('dl', { class: 'v-meta' },
+        h('dt', {}, '日期'), h('dd', {}, `${v.voucher_date}（${v.fiscal_year} 學年度）`),
+        h('dt', {}, '摘要'), h('dd', {}, v.description),
+        h('dt', {}, '收付款對象'), h('dd', {}, v.counterparty || '—')),
+      h('div', { class: 'table-wrap flat' }, h('table', { class: 'grid' },
+        h('thead', {}, h('tr', {}, ['科目', '摘要', h('span', { class: 'num' }, '借方'), h('span', { class: 'num' }, '貸方')].map((t) => h('th', {}, t)))),
+        h('tbody', {}, v.lines.map((l) => h('tr', {},
+          h('td', {}, h('span', { class: 'code' }, l.code), ' ', l.account_name), h('td', {}, l.memo || ''),
+          h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : '')))),
+        h('tfoot', {}, h('tr', {}, h('td', { colspan: 2 }, '合計'), h('td', { class: 'num' }, money(totals[0])), h('td', { class: 'num' }, money(totals[1])))))),
+      h('div', { class: 'v-actions' }, btns)),
+    h('h3', { class: 'sub' }, '處理歷程'),
+    h('ol', { class: 'timeline' }, v.history.map((x) => h('li', {},
+      h('span', { class: 'nowrap muted' }, fmtTime(x.created_at)), ' ', h('b', {}, HIST[x.action] || x.action), ' · ', x.actor_email,
+      x.reason ? h('div', { class: 'muted small' }, x.reason) : null))));
+}
+
+async function voucherEditor(ctxV) {
+  state.accounts = await api('GET', `/api/orgs/${state.orgId}/accounts`);
+  const src = ctxV.data || ctxV.copyFrom;
+  const isEdit = !!ctxV.id;
+  const postable = state.accounts.filter((a) => a.is_postable && a.is_active);
+  const label = (a) => `${a.code} ${a.name}`;
+  const byLabel = new Map(postable.map((a) => [label(a), a]));
+  const byCode = new Map(postable.map((a) => [a.code, a]));
+  const dl = h('datalist', { id: 'acct-list' }, postable.map((a) => h('option', { value: label(a) })));
+
+  const head = {
+    voucher_type: h('select', {}, Object.entries(VTYPE).map(([k, l]) => h('option', { value: k, selected: k === (src?.voucher_type || 'transfer') }, l))),
+    voucher_date: h('input', { type: 'date', value: isEdit ? src.voucher_date : today(), required: true }),
+    description: h('input', { value: src?.description || '', maxlength: 300, required: true, placeholder: '例如：收 115 學年度第 1 學期學費' }),
+    counterparty: h('input', { value: src?.counterparty || '', maxlength: 100, placeholder: '選填' }),
+  };
+  const lines = (src?.lines?.length ? src.lines : [{}, {}]).map((l) => ({
+    acct: l.account_id ? postable.find((a) => a.id === l.account_id) || null : null,
+    acctText: l.account_id ? (postable.find((a) => a.id === l.account_id) ? label(postable.find((a) => a.id === l.account_id)) : `${l.code} ${l.account_name}（已停用）`) : '',
+    debit: l.debit || '', credit: l.credit || '', memo: l.memo || '' }));
+  const tbody = h('tbody');
+  const foot = h('tfoot');
+  const err = h('p', { class: 'error', hidden: true });
+
+  function totals() {
+    return lines.reduce((t, l) => [t[0] + (parseMoney(l.debit) || 0), t[1] + (parseMoney(l.credit) || 0)], [0, 0]);
+  }
+  function drawFoot() {
+    const [d, c] = totals(); const diff = d - c;
+    foot.replaceChildren(h('tr', {}, h('td', { colspan: 2 }, '合計'),
+      h('td', { class: 'num' }, money(d)), h('td', { class: 'num' }, money(c)),
+      h('td', { class: 'num ' + (diff ? 'bad' : 'okc') }, diff ? `差 ${money(Math.abs(diff))}` : (d ? '平衡 ✓' : ''))));
+  }
+  function moneyInput(l, key, other) {
+    return h('input', { class: 'num', inputmode: 'numeric', value: l[key] ? money(parseMoney(l[key])) : '', placeholder: '0',
+      oninput: (e) => { l[key] = e.target.value; if (parseMoney(e.target.value)) { l[other] = ''; e.target.closest('tr').querySelector(`[data-k=${other}]`).value = ''; } drawFoot(); },
+      onblur: (e) => { const n = parseMoney(e.target.value); if (Number.isFinite(n) && n) e.target.value = money(n); },
+      'data-k': key });
+  }
+  function draw() {
+    tbody.replaceChildren(...lines.map((l, i) => {
+      const acctIn = h('input', { list: 'acct-list', value: l.acctText, placeholder: '輸入代碼或名稱搜尋', class: l.acctText && !l.acct ? 'invalid' : '',
+        oninput: (e) => { l.acctText = e.target.value; l.acct = byLabel.get(e.target.value) || byCode.get(e.target.value.trim()) || null; e.target.classList.toggle('invalid', !!e.target.value && !l.acct); },
+        onchange: (e) => { if (l.acct) { l.acctText = label(l.acct); e.target.value = l.acctText; } } });
+      return h('tr', {},
+        h('td', { class: 'acct' }, acctIn),
+        h('td', {}, h('input', { value: l.memo, maxlength: 200, placeholder: '選填', oninput: (e) => { l.memo = e.target.value; } })),
+        h('td', {}, moneyInput(l, 'debit', 'credit')), h('td', {}, moneyInput(l, 'credit', 'debit')),
+        h('td', { class: 'center' }, lines.length > 2 ? h('button', { class: 'link', 'aria-label': '刪除這一行', onclick: () => { lines.splice(i, 1); draw(); } }, '✕') : null));
+    }));
+    drawFoot();
+  }
+
+  function payload() {
+    for (const [i, l] of lines.entries()) {
+      if (l.acctText && !l.acct) throw new Error(`第 ${i + 1} 行：找不到「${l.acctText}」，請從清單選擇明細科目`);
+      for (const k of ['debit', 'credit']) { const n = parseMoney(l[k]); if (!Number.isInteger(n) || n < 0) throw new Error(`第 ${i + 1} 行：金額請填整數（元）`); }
+    }
+    const used = lines.filter((l) => l.acct || parseMoney(l.debit) || parseMoney(l.credit));
+    return {
+      voucher_type: head.voucher_type.value, voucher_date: head.voucher_date.value,
+      description: head.description.value.trim(), counterparty: head.counterparty.value.trim(),
+      lines: used.map((l) => ({ account_id: l.acct?.id, debit: parseMoney(l.debit), credit: parseMoney(l.credit), memo: l.memo.trim() })),
+    };
+  }
+  async function save(andSubmit) {
+    err.hidden = true;
+    try {
+      const body = payload();
+      const v = isEdit ? await api('PATCH', `/api/orgs/${state.orgId}/vouchers/${ctxV.id}`, body)
+        : await api('POST', `/api/orgs/${state.orgId}/vouchers`, body);
+      if (andSubmit) {
+        try { await api('POST', `/api/orgs/${state.orgId}/vouchers/${v.id}/submit`, {}); toast('已儲存並送審'); }
+        catch (e2) { state.voucher = { mode: 'edit', id: v.id, data: v }; render(); toast('已存成草稿，但還不能送審：' + e2.message, true); return; }
+      } else toast('草稿已儲存');
+      state.voucher = { id: v.id }; render();
+    } catch (e) { err.textContent = e.message; err.hidden = false; }
+  }
+  const field = (lbl, el, cls = '') => h('label', { class: 'field ' + cls }, h('span', {}, lbl), el);
+  draw();
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: () => { state.voucher = isEdit ? { id: ctxV.id } : null; render(); } }, '← 取消'),
+      h('h2', {}, isEdit ? '修改傳票草稿' : ctxV.copyFrom ? '新增傳票（複製）' : '新增傳票')),
+    h('div', { class: 'card' },
+      h('div', { class: 'v-form' }, field('傳票種類', head.voucher_type), field('日期', head.voucher_date),
+        field('摘要', head.description, 'wide'), field('收付款對象', head.counterparty)),
+      dl,
+      h('div', { class: 'table-wrap flat' }, h('table', { class: 'grid lines' },
+        h('colgroup', {}, h('col', { style: 'width:34%' }), h('col'), h('col', { style: 'width:15%' }), h('col', { style: 'width:15%' }), h('col', { style: 'width:44px' })),
+        h('thead', {}, h('tr', {}, ['科目', '摘要', h('span', { class: 'num' }, '借方'), h('span', { class: 'num' }, '貸方'), ''].map((t) => h('th', {}, t)))),
+        tbody, foot)),
+      h('button', { class: 'link add-line', onclick: () => { lines.push({ acct: null, acctText: '', debit: '', credit: '', memo: '' }); draw(); } }, '＋ 加一行'),
+      err,
+      h('div', { class: 'v-actions' },
+        h('button', { class: 'btn', onclick: () => save(false) }, '儲存草稿'),
+        h('button', { class: 'btn primary', onclick: () => save(true) }, '儲存並送審')),
+      h('p', { class: 'muted small' }, '金額以元為單位。草稿可以先存不平衡的分錄，送審時必須借貸平衡；送審後要等主管核准，核准後才會入帳並編號。')));
+}
+
+// ---------- 報表 ----------
+const RTABS = [['trial', '試算表'], ['ledger', '總分類帳'], ['journal', '日記帳']];
+const sideAmt = (n) => [n > 0 ? money(n) : '', n < 0 ? money(-n) : ''];
+const balText = (n) => (n ? `${money(Math.abs(n))} ${n > 0 ? '借' : '貸'}` : '0');
+
+async function viewReports() {
+  const r = state.report ||= { kind: 'trial', showControl: true, hideZero: true };
+  if (!state.fys || state.fys.org !== state.orgId) {
+    state.fys = { org: state.orgId, ...(await api('GET', `/api/orgs/${state.orgId}/reports/fiscal-years`)) };
+    const cur = state.fys.years.find((y) => y.fiscal_year === state.fys.current);
+    r.fy = cur.fiscal_year; r.from = cur.from; r.to = cur.to < state.fys.today ? cur.to : state.fys.today;
+  }
+  state.accounts = await api('GET', `/api/orgs/${state.orgId}/accounts`);
+  const org = state.me.orgs.find((o) => o.id === state.orgId);
+  const fySel = h('select', { onchange: (e) => {
+    const y = state.fys.years.find((x) => String(x.fiscal_year) === e.target.value);
+    r.fy = y.fiscal_year; r.from = y.from; r.to = y.to < state.fys.today || y.from > state.fys.today ? y.to : state.fys.today; render();
+  } }, state.fys.years.map((y) => h('option', { value: y.fiscal_year, selected: y.fiscal_year === r.fy }, `${y.fiscal_year} 學年度`)));
+  const fromIn = h('input', { type: 'date', value: r.from });
+  const toIn = h('input', { type: 'date', value: r.to });
+  const label = (a) => `${a.code} ${a.name}`;
+  const acctIn = h('input', { list: 'rep-acct', placeholder: '輸入代碼或名稱', value: r.accountId ? label(state.accounts.find((a) => a.id === r.accountId) || { code: '', name: '' }) : '' });
+  const dl = h('datalist', { id: 'rep-acct' }, state.accounts.map((a) => h('option', { value: label(a) })));
+  const run = () => {
+    r.from = fromIn.value; r.to = toIn.value;
+    if (r.kind === 'ledger') {
+      const v = acctIn.value.trim();
+      const a = state.accounts.find((x) => label(x) === v || x.code === v);
+      if (!a) return toast('請從清單選擇科目', true);
+      r.accountId = a.id;
+    }
+    render();
+  };
+  const controls = h('div', { class: 'toolbar no-print' },
+    h('label', { class: 'mini' }, h('span', {}, '學年度'), fySel),
+    h('label', { class: 'mini' }, h('span', {}, '從'), fromIn),
+    h('label', { class: 'mini' }, h('span', {}, '到'), toIn),
+    r.kind === 'ledger' ? h('label', { class: 'mini grow' }, h('span', {}, '科目'), acctIn, dl) : null,
+    h('button', { class: 'btn primary', onclick: run }, '查詢'),
+    h('div', { class: 'spacer' }),
+    h('button', { class: 'btn ghost', onclick: () => window.print() }, '列印'));
+
+  let body;
+  try {
+    body = r.kind === 'trial' ? await reportTrial(r) : r.kind === 'ledger' ? await reportLedger(r) : await reportJournal(r);
+  } catch (err) { body = h('p', { class: 'error' }, err.message); }
+  const title = RTABS.find((t) => t[0] === r.kind)[1];
+  return h('section', { class: 'report' },
+    h('div', { class: 'page-head no-print' }, h('h2', {}, '報表'),
+      h('div', { class: 'seg' }, RTABS.map(([k, l]) => h('button', { class: k === r.kind ? 'on' : '', onclick: () => { r.kind = k; render(); } }, l)))),
+    controls,
+    h('div', { class: 'print-head' },
+      h('div', { class: 'ph-school' }, org?.name || ''),
+      h('div', { class: 'ph-title' }, title),
+      h('div', { class: 'ph-range' }, `${r.from} 至 ${r.to}　（${r.fy} 學年度）　單位：新臺幣元`)),
+    body,
+    h('div', { class: 'print-foot' }, `列印時間：${new Date().toLocaleString('zh-TW', { hour12: false })}　列印人：${state.me.user.email}`));
+}
+
+async function reportTrial(r) {
+  const d = await api('GET', `/api/orgs/${state.orgId}/reports/trial-balance?from=${r.from}&to=${r.to}`);
+  const rows = d.rows.filter((x) => (r.showControl || x.is_postable) && (!r.hideZero || x.opening || x.debit || x.credit || x.closing));
+  const opts = h('div', { class: 'toolbar no-print' },
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: r.showControl, onchange: (e) => { r.showControl = e.target.checked; render(); } }), h('span', {}, '顯示各層小計')),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: r.hideZero, onchange: (e) => { r.hideZero = e.target.checked; render(); } }), h('span', {}, '隱藏沒有金額的科目')),
+    h('div', { class: 'spacer' }),
+    d.balanced ? h('span', { class: 'pill ok' }, '借貸平衡 ✓') : h('span', { class: 'pill off' }, '借貸不平衡，請聯絡系統管理員'));
+  const t = d.totals;
+  const openLedger = (x) => { if (!x.id) return; r.kind = 'ledger'; r.accountId = x.id; render(); };
+  return h('div', {}, opts, h('div', { class: 'table-wrap' }, h('table', { class: 'grid report-table click' },
+    h('thead', {},
+      h('tr', {}, h('th', { rowspan: 2 }, '代碼'), h('th', { rowspan: 2 }, '科目'), h('th', { colspan: 2, class: 'cg' }, '期初餘額'), h('th', { colspan: 2, class: 'cg' }, '本期發生額'), h('th', { colspan: 2, class: 'cg' }, '期末餘額')),
+      h('tr', {}, ['借方', '貸方', '借方', '貸方', '借方', '貸方'].map((x) => h('th', { class: 'num' }, x)))),
+    h('tbody', {}, rows.map((x) => h('tr', { class: (x.is_postable ? '' : 'sub ') + (x.level === 1 ? 'lvl1' : ''), onclick: () => openLedger(x), title: x.id ? '點一下看這個科目的總分類帳' : '' },
+      h('td', { class: 'code' }, h('span', { style: `padding-left:${r.showControl ? (x.level - 1) * 12 : 0}px` }, x.code)),
+      h('td', {}, x.name, x.is_active === 0 ? h('span', { class: 'pill tiny' }, '已停用') : null),
+      ...sideAmt(x.opening).map((v) => h('td', { class: 'num' }, v)),
+      h('td', { class: 'num' }, x.debit ? money(x.debit) : ''), h('td', { class: 'num' }, x.credit ? money(x.credit) : ''),
+      ...sideAmt(x.closing).map((v) => h('td', { class: 'num' }, v))))),
+    h('tfoot', {}, h('tr', {}, h('td', { colspan: 2 }, '合計（明細科目）'),
+      ...[t.opening_debit, t.opening_credit, t.debit, t.credit, t.closing_debit, t.closing_credit].map((v) => h('td', { class: 'num' }, money(v))))))),
+  rows.some((x) => x.is_virtual) ? h('p', { class: 'muted small' }, '「累計餘絀（以前學年度，尚未結轉）」是以前學年度收益減費用的差額。年度結帳功能完成後，會正式結轉到淨值科目。') : null);
+}
+
+async function reportLedger(r) {
+  if (!r.accountId) return h('div', { class: 'empty' }, h('h2', {}, '請選擇科目'), h('p', { class: 'muted' }, '在上方「科目」欄位輸入代碼或名稱，從清單選一個科目後按「查詢」。也可以在試算表點任一科目直接跳過來。'));
+  const d = await api('GET', `/api/orgs/${state.orgId}/reports/ledger?account_id=${r.accountId}&from=${r.from}&to=${r.to}`);
+  const multi = !d.account.is_postable;
+  const goV = (id) => { state.tab = 'vouchers'; state.voucher = { id }; render(); };
+  return h('div', {},
+    h('h3', { class: 'ledger-title' }, h('span', { class: 'code' }, d.account.code), ' ', d.account.name, multi ? h('span', { class: 'muted small' }, '（含所有子科目）') : null),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'grid report-table' },
+      h('thead', {}, h('tr', {}, ['日期', '傳票號碼', multi ? '科目' : null, '摘要', '借方', '貸方', '餘額'].filter(Boolean).map((x, i, a) => h('th', { class: i >= a.length - 3 ? 'num' : '' }, x)))),
+      h('tbody', {},
+        h('tr', { class: 'sub' }, h('td', {}, d.from), h('td', {}), multi ? h('td', {}) : null, h('td', {}, '期初餘額'), h('td', {}), h('td', {}), h('td', { class: 'num' }, balText(d.opening))),
+        d.entries.map((e) => h('tr', {},
+          h('td', { class: 'nowrap' }, e.entry_date),
+          h('td', { class: 'code' }, h('button', { class: 'link', onclick: () => goV(e.voucher_id) }, e.number)),
+          multi ? h('td', { class: 'nowrap' }, `${e.code} ${e.account_name}`) : null,
+          h('td', {}, e.memo ? `${e.description}－${e.memo}` : e.description),
+          h('td', { class: 'num' }, e.debit ? money(e.debit) : ''), h('td', { class: 'num' }, e.credit ? money(e.credit) : ''),
+          h('td', { class: 'num' }, balText(e.balance))))),
+      h('tfoot', {}, h('tr', {}, h('td', { colspan: multi ? 4 : 3 }, `本期合計（${d.entries.length} 筆）`),
+        h('td', { class: 'num' }, money(d.debit)), h('td', { class: 'num' }, money(d.credit)), h('td', { class: 'num' }, balText(d.closing)))))),
+    !d.entries.length ? h('p', { class: 'muted pad' }, '這段期間沒有交易') : null);
+}
+
+async function reportJournal(r) {
+  const d = await api('GET', `/api/orgs/${state.orgId}/reports/journal?from=${r.from}&to=${r.to}`);
+  if (!d.vouchers.length) return h('div', { class: 'empty' }, h('h2', {}, '這段期間沒有已過帳的傳票'));
+  const goV = (id) => { state.tab = 'vouchers'; state.voucher = { id }; render(); };
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'grid report-table journal' },
+    h('thead', {}, h('tr', {}, ['日期', '傳票號碼', '科目', '摘要', '借方', '貸方'].map((x, i) => h('th', { class: i >= 4 ? 'num' : '' }, x)))),
+    d.vouchers.map((v) => h('tbody', { class: 'jv' },
+      v.lines.map((l, i) => h('tr', {},
+        h('td', { class: 'nowrap' }, i ? '' : v.voucher_date),
+        h('td', { class: 'code' }, i ? '' : h('button', { class: 'link', onclick: () => goV(v.id) }, v.number)),
+        h('td', { class: 'nowrap' + (l.credit ? ' cr' : '') }, `${l.code} ${l.account_name}`),
+        h('td', {}, i ? (l.memo || '') : [v.description, v.status === 'reversed' ? h('span', { class: 'pill tiny' }, '已沖銷') : null, l.memo ? `－${l.memo}` : null]),
+        h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : ''))))),
+    h('tfoot', {}, h('tr', {}, h('td', { colspan: 4 }, `合計（${d.vouchers.length} 張傳票）`), h('td', { class: 'num' }, money(d.debit)), h('td', { class: 'num' }, money(d.credit))))));
+}
+
+// ---------- 成員 ----------
+async function viewMembers() {
+  const org = await api('GET', `/api/orgs/${state.orgId}`);
+  const members = await api('GET', `/api/orgs/${state.orgId}/members`);
+  const roleOpts = Object.entries(state.me.roles);
+  const add = () => dialog('新增成員', [
+    { name: 'email', label: '學校 email', type: 'email', required: true, placeholder: `name@${org.allowed_domains.split(',')[0]}` },
+    { name: 'role', label: '角色', type: 'select', value: 'viewer', options: roleOpts },
+  ], async (v) => { await api('POST', `/api/orgs/${state.orgId}/members`, v); toast('已加入名單'); render(); }, '加入');
+  const edit = (m) => dialog(`修改 ${m.email}`, [
+    { name: 'role', label: '角色', type: 'select', value: m.role, options: roleOpts },
+    { name: 'is_active', label: '允許登入使用', type: 'checkbox', value: m.is_active },
+  ], async (v) => { await api('PATCH', `/api/orgs/${state.orgId}/members/${m.user_id}`, v); toast('已儲存'); render(); });
+
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, '成員與權限'), h('div', { class: 'spacer' }), h('button', { class: 'btn primary', onclick: add }, '＋ 新增成員')),
+    h('p', { class: 'muted' }, `只有名單內、且 email 屬於 ${org.allowed_domains} 的帳號可以登入。`),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['Email', '姓名', '角色', '狀態', '最近登入', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, members.map((m) => h('tr', { class: m.is_active ? '' : 'inactive' },
+        h('td', {}, m.email), h('td', {}, m.display_name || h('span', { class: 'muted' }, '尚未登入')),
+        h('td', {}, state.me.roles[m.role]), h('td', {}, m.is_active ? h('span', { class: 'pill ok' }, '啟用') : h('span', { class: 'pill off' }, '停用')),
+        h('td', {}, fmtTime(m.last_login_at)),
+        h('td', { class: 'actions' }, h('button', { class: 'link', onclick: () => edit(m) }, '修改'))))))),
+    h('details', { class: 'help' }, h('summary', {}, '各角色可以做什麼？'),
+      h('ul', {},
+        h('li', {}, h('b', {}, '系統管理員：'), '管理成員、學校設定、科目表；可以製票，也可以核准、退回、沖銷'),
+        h('li', {}, h('b', {}, '會計：'), '維護科目表、製票與送審、查看稽核紀錄'),
+        h('li', {}, h('b', {}, '出納：'), '製票與送審（例如收付款）'),
+        h('li', {}, h('b', {}, '主管（核章）：'), '核准過帳、退回、沖銷傳票，查看稽核紀錄'),
+        h('li', {}, h('b', {}, '檢視：'), '只能查看科目與傳票'))));
+}
+
+// ---------- 稽核 ----------
+async function viewAudit() {
+  const rows = await api('GET', `/api/orgs/${state.orgId}/audit?limit=200`);
+  const summary = (r) => {
+    const a = r.after_json ? JSON.parse(r.after_json) : {};
+    const b = r.before_json ? JSON.parse(r.before_json) : {};
+    if (r.entity === 'account' && r.action === 'update') {
+      const changed = Object.keys(a).filter((k) => k !== 'updated_at' && k !== 'reason' && JSON.stringify(a[k]) !== JSON.stringify(b[k]));
+      return `${a.code || ''} ${a.name || ''} ${a.reason || ''}`.trim() + (changed.length ? `（變更：${changed.map((k) => FIELD[k] || k).join('、')}）` : '');
+    }
+    if (r.entity === 'account') return `${a.code} ${a.name}`;
+    if (r.entity === 'accounts') return `${a.template}，共 ${a.count} 個科目`;
+    if (r.entity === 'membership') return `${a.email}：${state.me.roles[a.role] || a.role}${a.is_active === 0 ? '（停用）' : ''}`;
+    if (r.entity === 'org') return a.name + (a.require_separate_approver !== undefined && a.require_separate_approver !== b.require_separate_approver ? `（製票人不得核准：${a.require_separate_approver ? '開' : '關'}）` : '');
+    if (r.entity === 'voucher') {
+      const what = `${r.voucher_number || '（未編號）'} ${r.voucher_description || ''}`.trim();
+      return what + (a.total != null ? `，${money(a.total)} 元` : '') + (a.reason && r.action !== 'create' ? `；原因：${a.reason}` : '');
+    }
+    return '';
+  };
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, '稽核紀錄'), h('span', { class: 'muted' }, '紀錄只能新增，任何人都無法修改或刪除')),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['時間', '操作者', '動作', '對象', '內容'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, rows.map((r) => h('tr', {},
+        h('td', { class: 'nowrap' }, fmtTime(r.created_at)), h('td', {}, r.actor_email || '系統'),
+        h('td', { class: 'nowrap' }, ACTION[r.action] || r.action), h('td', { class: 'nowrap' }, ENTITY[r.entity] || r.entity), h('td', {}, summary(r))))))));
+}
+
+// ---------- 學校設定 ----------
+async function viewSettings() {
+  const org = await api('GET', `/api/orgs/${state.orgId}`);
+  const sa = state.me.user.is_super_admin;
+  const f = h('form', { class: 'card form', onsubmit: async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(f));
+    const body = { name: fd.name, short_name: fd.short_name, fiscal_year_start_month: Number(fd.fiscal_year_start_month), require_separate_approver: fd.require_separate_approver === 'on' };
+    if (sa) body.allowed_domains = fd.allowed_domains;
+    try { await api('PATCH', `/api/orgs/${state.orgId}`, body); toast('已儲存'); await loadMe(); render(); } catch (err) { toast(err.message, true); }
+  } },
+  h('label', { class: 'field' }, h('span', {}, '學校全名'), h('input', { name: 'name', value: org.name, required: true })),
+  h('label', { class: 'field' }, h('span', {}, '簡稱'), h('input', { name: 'short_name', value: org.short_name || '' })),
+  h('label', { class: 'field' }, h('span', {}, '會計年度起始月份'),
+    h('select', { name: 'fiscal_year_start_month' }, Array.from({ length: 12 }, (_, i) => h('option', { value: i + 1, selected: org.fiscal_year_start_month === i + 1 }, `${i + 1} 月`))),
+    h('small', { class: 'muted' }, '私立學校通常為 8 月 1 日至隔年 7 月 31 日')),
+  h('label', { class: 'field check' }, h('input', { type: 'checkbox', name: 'require_separate_approver', checked: !!org.require_separate_approver }),
+    h('span', {}, '製票人和送審人不能核准自己的傳票（建議開啟）')),
+  h('label', { class: 'field' }, h('span', {}, '允許登入的 email 網域'),
+    h('input', { name: 'allowed_domains', value: org.allowed_domains, disabled: !sa }),
+    h('small', { class: 'muted' }, sa ? '多個網域用逗號分隔' : '只有平台管理員可以修改')),
+  h('div', {}, h('button', { class: 'btn primary' }, '儲存')));
+  return h('section', {}, h('div', { class: 'page-head' }, h('h2', {}, '學校設定')), f);
+}
+
+// ---------- 所有學校（平台管理員） ----------
+async function viewOrgs() {
+  const orgs = await api('GET', '/api/orgs');
+  const add = () => dialog('新增學校', [
+    { name: 'name', label: '學校全名', required: true },
+    { name: 'short_name', label: '簡稱' },
+    { name: 'allowed_domains', label: '允許登入的 email 網域', required: true, placeholder: 'mail.thvs.tp.edu.tw' },
+    { name: 'fiscal_year_start_month', label: '會計年度起始月份', type: 'select', value: '8', options: Array.from({ length: 12 }, (_, i) => [String(i + 1), `${i + 1} 月`]) },
+    { name: 'admin_email', label: '這所學校的第一位系統管理員 email', type: 'email', required: true },
+    { name: 'seed_template', label: '套用私立學校預設科目表', type: 'checkbox', value: true },
+  ], async (v) => {
+    const r = await api('POST', '/api/orgs', { ...v, fiscal_year_start_month: Number(v.fiscal_year_start_month) });
+    toast(`已建立 ${r.org.name}，套用 ${r.seeded_accounts} 個科目`);
+    state.orgId = r.org.id; localStorage.setItem('orgId', r.org.id);
+    await loadMe(); state.tab = 'accounts'; render();
+  }, '建立');
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, '所有學校'), h('div', { class: 'spacer' }), h('button', { class: 'btn primary', onclick: add }, '＋ 新增學校')),
+    orgs.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['學校', '允許網域', '會計年度起', '狀態', '建立時間'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, orgs.map((o) => h('tr', {}, h('td', {}, o.name), h('td', {}, o.allowed_domains), h('td', {}, `${o.fiscal_year_start_month} 月`),
+        h('td', {}, o.is_active ? h('span', { class: 'pill ok' }, '啟用') : h('span', { class: 'pill off' }, '停用')), h('td', {}, fmtTime(o.created_at)))))))
+      : h('div', { class: 'empty' }, h('h2', {}, '還沒有任何學校'), h('p', { class: 'muted' }, '按右上角「新增學校」建立第一所學校。')));
+}
+
+// ---------- 啟動 ----------
+async function boot() {
+  const cfg = await (await fetch('/api/config')).json();
+  const fb = initializeApp(cfg.firebase);
+  state.auth = getAuth(fb);
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account', ...(cfg.login_hint_domain ? { hd: cfg.login_hint_domain } : {}) });
+
+  $('btn-login').onclick = async () => {
+    $('login-error').hidden = true;
+    try { await signInWithPopup(state.auth, provider); }
+    catch (err) { if (err.code !== 'auth/popup-closed-by-user') { $('login-error').textContent = '登入失敗：' + (err.message || err.code); $('login-error').hidden = false; } }
+  };
+  $('btn-logout').onclick = () => signOut(state.auth);
+
+  onAuthStateChanged(state.auth, async (user) => {
+    $('boot').hidden = true;
+    if (!user) { $('shell').hidden = true; $('login').hidden = false; return; }
+    try {
+      await loadMe();
+      $('login').hidden = true; $('shell').hidden = false;
+      render();
+    } catch (err) {
+      await signOut(state.auth);
+      $('login-error').textContent = err.message; $('login-error').hidden = false;
+    }
+  });
+}
+boot().catch((err) => { $('boot').textContent = '系統載入失敗：' + err.message; });

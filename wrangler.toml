@@ -1,0 +1,23 @@
+name = "school-accounting"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "school-accounting"
+database_id = "請貼上 Cloudflare D1 資料庫的 ID"
+# 資料表會在第一次使用時自動建立，不用另外執行任何指令
+
+# 這些是公開設定，不是祕密（Firebase 網頁設定本來就會出現在瀏覽器裡）
+[vars]
+FIREBASE_PROJECT_ID = "your-firebase-project-id"
+FIREBASE_API_KEY = "your-firebase-web-api-key"
+FIREBASE_AUTH_DOMAIN = "your-firebase-project-id.firebaseapp.com"
+LOGIN_HINT_DOMAIN = "mail.thvs.tp.edu.tw"
+# 平台管理員（可新增學校）。多人用逗號分隔。
+SUPER_ADMIN_EMAILS = "you@mail.thvs.tp.edu.tw"

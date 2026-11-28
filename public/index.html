@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>學校會計系統</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="login" class="login" hidden>
+    <div class="login-card">
+      <div class="brand-mark">帳</div>
+      <h1>學校會計系統</h1>
+      <p class="muted">請使用學校的 Google 帳號登入</p>
+      <button id="btn-login" class="btn primary lg">以 Google 帳號登入</button>
+      <p id="login-error" class="error" hidden></p>
+    </div>
+  </div>
+
+  <div id="shell" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark sm">帳</span><span>學校會計系統</span></div>
+      <select id="org-select" aria-label="切換學校"></select>
+      <div class="spacer"></div>
+      <span id="me" class="muted"></span>
+      <button id="btn-logout" class="btn ghost">登出</button>
+    </header>
+    <nav class="tabs" id="tabs"></nav>
+    <main id="view" class="view"></main>
+  </div>
+
+  <div id="boot" class="boot">載入中…</div>
+
+  <dialog id="dlg">
+    <form method="dialog" id="dlg-form">
+      <h2 id="dlg-title"></h2>
+      <div id="dlg-body"></div>
+      <p id="dlg-error" class="error" hidden></p>
+      <div class="dlg-actions">
+        <button value="cancel" class="btn ghost" formnovalidate>取消</button>
+        <button value="ok" class="btn primary" id="dlg-ok">儲存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+</body>
+</html>
