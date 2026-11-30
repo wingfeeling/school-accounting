@@ -6,6 +6,7 @@ import { buildTemplate, TEMPLATE_NAME } from './coa-private-school.js';
 import { HttpError, json, now, uuid, csv, str, auditStmt } from './util.js';
 import * as V from './vouchers.js';
 import * as R from './reports.js';
+import * as I from './imports.js';
 import { ensureSchema } from './schema.js';
 
 export const ROLES = {
@@ -27,6 +28,7 @@ const PERMS = {
   'members.manage': ['admin'],
   'org.settings': ['admin'],
   'audit.read': ['admin', 'accountant', 'approver'],
+  'imports.manage': ['admin'],                            // 匯入會直接過帳，只開放系統管理員
 };
 
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -412,6 +414,19 @@ export function createApp({ verify = verifyFirebaseToken } = {}) {
         if (rm[2] === 'trial-balance') return json(await R.trialBalance(db, org, url));
         if (rm[2] === 'ledger') return json(await R.ledger(db, org, url));
         if (rm[2] === 'journal') return json(await R.journal(db, org, url));
+      }
+
+      const im = path.match(/^\/api\/orgs\/([^/]+)\/imports(?:\/(plan)|\/([^/]+)(?:\/(lines|commit|rollback))?)?$/);
+      if (im) {
+        const [, orgId, isPlan, bid, action] = im;
+        const { org, role } = await orgAccess(db, ctx, orgId);
+        need(role, 'imports.manage');
+        if (isPlan && method === 'POST') return json(await I.plan(db, org, body));
+        if (!isPlan && !bid && method === 'GET') return json(await I.listBatches(db, org));
+        if (!isPlan && !bid && method === 'POST') return json(await I.createBatch(db, ctx, org, body), 201);
+        if (bid && action === 'lines' && method === 'POST') return json(await I.uploadLines(db, org, bid, body));
+        if (bid && action === 'commit' && method === 'POST') return json(await I.commit(db, ctx, org, bid));
+        if (bid && action === 'rollback' && method === 'POST') return json(await I.rollback(db, ctx, org, bid, body));
       }
 
       throw new HttpError(404, '找不到這個功能');

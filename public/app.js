@@ -11,6 +11,7 @@ function h(tag, attrs = {}, ...kids) {
     if (v === false || v == null) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v; // 用 CSSOM 設定，網站的安全政策（CSP）才不會擋
     else if (v === true) el.setAttribute(k, '');
     else el.setAttribute(k, v);
   }
@@ -25,11 +26,11 @@ const fmtTime = (s) => (s ? new Date(s).toLocaleString('zh-TW', { hour12: false 
 
 const CATEGORY = { asset: '資產', liability: '負債', equity: '淨值', revenue: '收益', expense: '成本與費用' };
 const NORMAL = { debit: '借', credit: '貸' };
-const ACTION = { create: '新增', update: '修改', seed: '套用範本', submit: '送審', reject: '退回', post: '核准過帳', void: '作廢', reverse: '沖銷' };
+const ACTION = { create: '新增', update: '修改', seed: '套用範本', submit: '送審', reject: '退回', post: '核准過帳', void: '作廢', reverse: '沖銷', import: '匯入', rollback: '復原匯入' };
 const FIELD = { name: '名稱', description: '說明', normal_balance: '正常餘額', is_postable: '明細／統制', is_active: '啟用狀態' };
-const ENTITY = { org: '學校', membership: '成員', account: '科目', accounts: '科目表', voucher: '傳票' };
+const ENTITY = { org: '學校', membership: '成員', account: '科目', accounts: '科目表', voucher: '傳票', import: '原系統資料' };
 const CAN = {
-  write: ['admin', 'accountant'], vwrite: ['admin', 'accountant', 'cashier'], approve: ['admin', 'approver'], members: ['admin'], audit: ['admin', 'accountant', 'approver'], settings: ['admin'],
+  write: ['admin', 'accountant'], vwrite: ['admin', 'accountant', 'cashier'], approve: ['admin', 'approver'], members: ['admin'], audit: ['admin', 'accountant', 'approver'], settings: ['admin'], import: ['admin'],
 };
 
 const state = { auth: null, me: null, orgId: localStorage.getItem('orgId'), role: null, tab: 'vouchers', voucher: null, vfilter: 'open', vq: '', accounts: [], expanded: new Set(), showInactive: false, q: '' };
@@ -96,7 +97,7 @@ async function loadMe() {
   if (!state.me.orgs.some((o) => o.id === state.orgId)) state.orgId = state.me.orgs[0]?.id || null;
   sel.value = state.orgId || '';
   sel.hidden = !state.me.orgs.length;
-  sel.onchange = () => { state.voucher = null; state.report = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
+  sel.onchange = () => { state.voucher = null; state.report = null; state.imp = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
 }
 
 function renderTabs() {
@@ -107,6 +108,7 @@ function renderTabs() {
     tabs.push(['vouchers', '傳票']);
     tabs.push(['reports', '報表']);
     tabs.push(['accounts', '會計科目']);
+    if (CAN.import.includes(state.role)) tabs.push(['import', '資料匯入']);
     if (CAN.members.includes(state.role)) tabs.push(['members', '成員與權限']);
     if (CAN.audit.includes(state.role)) tabs.push(['audit', '稽核紀錄']);
     if (CAN.settings.includes(state.role)) tabs.push(['settings', '學校設定']);
@@ -124,7 +126,7 @@ async function render() {
   view.replaceChildren(h('p', { class: 'muted' }, '載入中…'));
   try {
     if (!state.tab) return view.replaceChildren(h('div', { class: 'empty' }, h('h2', {}, '尚未加入任何學校'), h('p', { class: 'muted' }, '請聯絡學校的系統管理員把你的帳號加入名單。')));
-    const fn = { vouchers: viewVouchers, reports: viewReports, accounts: viewAccounts, members: viewMembers, audit: viewAudit, settings: viewSettings, orgs: viewOrgs }[state.tab];
+    const fn = { vouchers: viewVouchers, reports: viewReports, accounts: viewAccounts, members: viewMembers, audit: viewAudit, settings: viewSettings, orgs: viewOrgs, import: viewImport }[state.tab];
     view.replaceChildren(await fn());
   } catch (err) {
     view.replaceChildren(h('p', { class: 'error' }, err.message));
@@ -261,7 +263,7 @@ async function viewVouchers() {
       h('tbody', {}, rows.map((v) => h('tr', { tabindex: 0, onclick: () => { state.voucher = { id: v.id }; render(); }, onkeydown: (e) => { if (e.key === 'Enter') { state.voucher = { id: v.id }; render(); } } },
         h('td', { class: 'nowrap' }, v.voucher_date), h('td', { class: 'code' }, v.number || h('span', { class: 'muted' }, '（未編號）')),
         h('td', { class: 'nowrap' }, VTYPE[v.voucher_type]),
-        h('td', {}, v.description, v.reversal_of_id ? h('span', { class: 'pill tiny' }, '沖銷') : null),
+        h('td', {}, v.description, v.reversal_of_id ? h('span', { class: 'pill tiny' }, '沖銷') : null, v.import_batch_id ? h('span', { class: 'pill tiny' }, '原系統匯入') : null),
         h('td', {}, v.counterparty || ''), h('td', { class: 'num' }, money(v.total)), h('td', {}, statusPill(v.status)),
         h('td', { class: 'muted small' }, v.created_by_email.split('@')[0]))))))
       : h('div', { class: 'empty' }, h('h2', {}, state.vq ? '找不到符合的傳票' : '這裡還沒有傳票'),
@@ -310,6 +312,7 @@ async function voucherDetail(id) {
         h('div', {}, h('div', { class: 'v-type' }, VTYPE[v.voucher_type]), h('div', { class: 'v-num code' }, v.number || '（過帳後編號）')),
         h('div', { class: 'spacer' }), statusPill(v.status)),
       v.reject_reason && v.status === 'draft' ? h('p', { class: 'notice warn' }, `主管退回：${v.reject_reason}`) : null,
+      v.import_batch_id ? h('p', { class: 'notice' }, `這張傳票是從原會計系統匯入的（${v.import_source || '匯入檔案'}，${fmtTime(v.imported_at)}），保留原系統的傳票號碼。`) : null,
       v.reversal_of_id ? h('p', { class: 'notice' }, '這是沖銷傳票，沖銷 ', link(v.reversal_of_id, v.reversal_of_number)) : null,
       v.reversed_by_id ? h('p', { class: 'notice' }, '這張傳票已被 ', link(v.reversed_by_id, v.reversed_by_number), ' 沖銷') : null,
       v.status === 'draft' && v.lines.reduce((t, l) => t + l.debit - l.credit, 0) !== 0
@@ -326,8 +329,8 @@ async function voucherDetail(id) {
           h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : '')))),
         h('tfoot', {}, h('tr', {}, h('td', { colspan: 2 }, '合計'), h('td', { class: 'num' }, money(totals[0])), h('td', { class: 'num' }, money(totals[1])))))),
       h('div', { class: 'v-actions' }, btns)),
-    h('h3', { class: 'sub' }, '處理歷程'),
-    h('ol', { class: 'timeline' }, v.history.map((x) => h('li', {},
+    v.history.length ? h('h3', { class: 'sub' }, '處理歷程') : null,
+    !v.history.length ? null : h('ol', { class: 'timeline' }, v.history.map((x) => h('li', {},
       h('span', { class: 'nowrap muted' }, fmtTime(x.created_at)), ' ', h('b', {}, HIST[x.action] || x.action), ' · ', x.actor_email,
       x.reason ? h('div', { class: 'muted small' }, x.reason) : null))));
 }
@@ -443,6 +446,12 @@ async function viewReports() {
     const cur = state.fys.years.find((y) => y.fiscal_year === state.fys.current);
     r.fy = cur.fiscal_year; r.from = cur.from; r.to = cur.to < state.fys.today ? cur.to : state.fys.today;
   }
+  if (r.pending) {
+    // 從匯入結果跳過來：直接看匯入那一學年度
+    const y = state.fys.years.find((x) => x.from <= r.pending.to && r.pending.to <= x.to);
+    if (y) { r.fy = y.fiscal_year; r.from = r.pending.from >= y.from ? r.pending.from : y.from; r.to = r.pending.to; }
+    delete r.pending;
+  }
   state.accounts = await api('GET', `/api/orgs/${state.orgId}/accounts`);
   const org = state.me.orgs.find((o) => o.id === state.orgId);
   const fySel = h('select', { onchange: (e) => {
@@ -530,7 +539,7 @@ async function reportLedger(r) {
           h('td', { class: 'nowrap' }, e.entry_date),
           h('td', { class: 'code' }, h('button', { class: 'link', onclick: () => goV(e.voucher_id) }, e.number)),
           multi ? h('td', { class: 'nowrap' }, `${e.code} ${e.account_name}`) : null,
-          h('td', {}, e.memo ? `${e.description}－${e.memo}` : e.description),
+          h('td', {}, e.memo && e.memo !== e.description ? `${e.description}－${e.memo}` : e.description),
           h('td', { class: 'num' }, e.debit ? money(e.debit) : ''), h('td', { class: 'num' }, e.credit ? money(e.credit) : ''),
           h('td', { class: 'num' }, balText(e.balance))))),
       h('tfoot', {}, h('tr', {}, h('td', { colspan: multi ? 4 : 3 }, `本期合計（${d.entries.length} 筆）`),
@@ -549,10 +558,220 @@ async function reportJournal(r) {
         h('td', { class: 'nowrap' }, i ? '' : v.voucher_date),
         h('td', { class: 'code' }, i ? '' : h('button', { class: 'link', onclick: () => goV(v.id) }, v.number)),
         h('td', { class: 'nowrap' + (l.credit ? ' cr' : '') }, `${l.code} ${l.account_name}`),
-        h('td', {}, i ? (l.memo || '') : [v.description, v.status === 'reversed' ? h('span', { class: 'pill tiny' }, '已沖銷') : null, l.memo ? `－${l.memo}` : null]),
+        h('td', {}, i ? (l.memo && l.memo !== v.description ? l.memo : '') : [v.description, v.status === 'reversed' ? h('span', { class: 'pill tiny' }, '已沖銷') : null, l.memo && l.memo !== v.description ? `－${l.memo}` : null]),
         h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : ''))))),
     h('tfoot', {}, h('tr', {}, h('td', { colspan: 4 }, `合計（${d.vouchers.length} 張傳票）`), h('td', { class: 'num' }, money(d.debit)), h('td', { class: 'num' }, money(d.credit))))));
 }
+
+// ---------- 從原系統匯入 ----------
+const CHUNK_LINES = 1500;
+const ACTION_LABEL = { create: ['新增', 'ok'], exists: ['沿用', ''], rename: ['沿用並改名', 'warn'] };
+
+async function viewImport() {
+  const st = state.imp ||= {};
+  if (st.result) return importResult(st);
+  if (st.parsed) return importPreview(st);
+  const hist = await api('GET', `/api/orgs/${state.orgId}/imports`);
+  const input = h('input', { type: 'file', accept: '.xlsx', hidden: true, onchange: (e) => e.target.files[0] && readFile(e.target.files[0]) });
+  const status = h('p', { class: 'muted', hidden: true });
+  async function readFile(file) {
+    status.hidden = false; status.className = 'muted'; status.textContent = `正在讀取 ${file.name}…`;
+    try {
+      const [{ readXlsx }, { parseLedger }] = await Promise.all([import('./xlsx.js'), import('./gl-import.js')]);
+      const parsed = parseLedger(await readXlsx(await file.arrayBuffer()));
+      if (!parsed.accounts.length) throw new Error(parsed.problems[0] || '檔案裡找不到總分類帳的資料');
+      Object.assign(st, { fileName: file.name, parsed, skipClosing: true, rename: true, typeMap: {} });
+      await replan(st);
+      render();
+    } catch (err) { status.className = 'error'; status.textContent = err.message; }
+  }
+  const drop = h('div', { class: 'drop', tabindex: 0, onclick: () => input.click(), onkeydown: (e) => { if (e.key === 'Enter') input.click(); },
+    ondragover: (e) => { e.preventDefault(); drop.classList.add('over'); }, ondragleave: () => drop.classList.remove('over'),
+    ondrop: (e) => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) readFile(f); } },
+  h('div', { class: 'drop-icon' }, '⤓'), h('b', {}, '把原系統匯出的總分類帳 Excel 拖到這裡'), h('span', { class: 'muted' }, '或點一下選擇檔案（.xlsx）'), input);
+  const STATUS = { committed: ['已匯入', 'ok'], rolled_back: ['已復原', 'off'] };
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, '從原系統匯入')),
+    h('div', { class: 'card import-intro' },
+      h('p', {}, '匯入原會計系統的總分類帳後，系統會自動：'),
+      h('ol', {},
+        h('li', {}, h('b', {}, '建立科目：'), '依原系統的科目代碼，放到新系統對應的上層科目底下（例如 1102101 放在 1102 銀行存款底下）'),
+        h('li', {}, h('b', {}, '開帳：'), '把原系統的「上期結餘」做成一張期初開帳傳票'),
+        h('li', {}, h('b', {}, '匯入傳票：'), '依傳票號碼把分錄組回完整的傳票，直接成為已過帳傳票，保留原系統的號碼'),
+        h('li', {}, h('b', {}, '核對：'), '匯入後逐一比對每個科目的餘額是否和原系統一致')),
+      h('p', { class: 'muted small' }, '檔案只會在你的瀏覽器裡讀取，確認之前不會寫入任何資料。請匯出「全部科目」的總分類帳，只有部分科目的話，傳票會借貸不平衡而無法匯入。'),
+      drop, status),
+    hist.length ? [h('h3', { class: 'sub' }, '匯入紀錄'), h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['匯入時間', '檔案', '資料期間', h('span', { class: 'num' }, '傳票'), '核對', '狀態', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, hist.map((b) => {
+        const r = b.result || {};
+        return h('tr', {},
+          h('td', { class: 'nowrap' }, fmtTime(b.committed_at || b.created_at), h('div', { class: 'muted small' }, b.created_by_email.split('@')[0])),
+          h('td', {}, b.source_name || '—', b.mode === 'accounts' ? h('span', { class: 'pill tiny' }, '只建立科目') : null),
+          h('td', { class: 'nowrap' }, b.period_from ? `${b.period_from} ～ ${b.period_to}` : '—'),
+          h('td', { class: 'num' }, b.mode === 'full' ? money(r.vouchers) : `${r.accounts_created || 0} 個科目`),
+          h('td', {}, r.verify ? (r.verify.matched === r.verify.checked ? h('span', { class: 'okc' }, `✓ ${r.verify.checked} 個科目一致`) : h('span', { class: 'bad' }, `${r.verify.checked - r.verify.matched} 個科目不一致`)) : ''),
+          h('td', {}, h('span', { class: 'pill ' + STATUS[b.status][1] }, STATUS[b.status][0]), b.rolled_back_at ? h('div', { class: 'muted small' }, fmtTime(b.rolled_back_at)) : null),
+          h('td', { class: 'actions' }, b.can_rollback ? h('button', { class: 'link', onclick: () => dialog('復原這次匯入', [
+            { name: '_n', type: 'static', label: '說明', value: `會刪除這次匯入的 ${money(r.vouchers)} 張傳票和它們的總分類帳分錄（科目會保留）。只有最近一次匯入、而且裡面的傳票都沒被沖銷時才能復原。` },
+            { name: 'reason', label: '復原原因', required: true },
+          ], async (v) => { const x = await api('POST', `/api/orgs/${state.orgId}/imports/${b.id}/rollback`, v); toast(`已復原，刪除 ${money(x.deleted_vouchers)} 張傳票`); state.fys = null; render(); }, '確定復原') }, '復原') : null));
+      }))))] : null);
+}
+
+async function replan(st) {
+  const p = st.parsed;
+  st.plan = await api('POST', `/api/orgs/${state.orgId}/imports/plan`, {
+    accounts: p.accounts.map((a) => ({ code: a.code, name: a.name, has_lines: a.line_count > 0 && !a.summary, summary: a.summary })),
+    numbers: p.vouchers.map((v) => v.number), rename_to_file: st.rename,
+  });
+}
+
+async function importPreview(st) {
+  const { finalize } = await import('./gl-import.js');
+  const p = st.parsed; const pl = st.plan;
+  const fin = finalize(p, { skipClosing: st.skipClosing, typeMap: st.typeMap });
+  const dup = new Set(pl.duplicates);
+  const newVouchers = fin.vouchers.filter((v) => !dup.has(v.number));
+  const itemBy = Object.fromEntries(pl.items.map((x) => [x.code, x]));
+  const plOpen = p.period && p.accounts.some((a) => a.opening && ['revenue', 'expense'].includes(itemBy[a.code]?.category));
+
+  const checks = [
+    [!p.problems.length, '逐筆驗算餘額', p.problems.length ? p.problems.join('\n') : `${p.accounts.length} 個科目、${money(p.accounts.reduce((t, a) => t + a.line_count, 0))} 筆分錄，每一筆的餘額都和原系統印出的一致`],
+    [fin.openingBalanced, '上期結餘借貸平衡', fin.openingBalanced ? `借貸各 ${money(p.opening.debit)} 元` : `借方 ${money(p.opening.debit)}、貸方 ${money(p.opening.credit)}，相差 ${money(Math.abs(p.opening.debit - p.opening.credit))} 元。檔案可能只有部分科目`],
+    [!fin.unbalanced.length, '每張傳票借貸平衡', fin.unbalanced.length ? `有 ${money(fin.unbalanced.length)} 張傳票借貸不平衡。通常是因為檔案只匯出了部分科目，同一張傳票的另一邊在別的科目裡` : `${money(fin.vouchers.length)} 張傳票全部平衡`],
+    [!pl.errors.length, '科目對照', pl.errors.length ? pl.errors.join('\n') : `新增 ${pl.counts.create} 個、沿用 ${pl.counts.exists + pl.counts.rename} 個科目`],
+  ];
+  const canFull = checks.every((c) => c[0]) && fin.lineCount > 0;
+  const canAccounts = !pl.errors.length;
+
+  const typeRows = p.typeCodes.filter((t) => !(st.skipClosing && t.closing === t.count)).map((t) => h('div', { class: 'type-map' },
+    h('span', {}, `原系統種類「${t.code || '空白'}」`, h('span', { class: 'muted small' }, `　${money(t.count - (st.skipClosing ? t.closing : 0))} 張，例如 ${t.example.number}「${t.example.description.slice(0, 18)}」`)),
+    h('select', { onchange: (e) => { st.typeMap[t.code] = e.target.value; } },
+      Object.entries(VTYPE).map(([k, l]) => h('option', { value: k, selected: k === (st.typeMap[t.code] || (t.code === '1' ? 'receipt' : t.code === '2' ? 'payment' : 'transfer')) }, l)))));
+
+  async function run(mode) {
+    const vouchers = newVouchers;
+    const summary = mode === 'full'
+      ? `會建立 ${pl.counts.create} 個科目，並匯入 ${money(vouchers.length)} 張傳票（${money(vouchers.reduce((t, v) => t + v.lines.length, 0))} 筆分錄），匯入後直接是「已過帳」。${dup.size ? `另有 ${money(dup.size)} 張之前已匯入過，會略過。` : ''}`
+      : `會建立 ${pl.counts.create} 個科目${pl.counts.rename ? `、修改 ${pl.counts.rename} 個科目名稱` : ''}，不匯入任何傳票。`;
+    dialog(mode === 'full' ? '確認匯入' : '確認只建立科目', [{ name: '_n', type: 'static', label: '內容', value: summary }], async () => {
+      $('dlg').close();
+      const prog = h('div', { class: 'progress' }, h('div', { class: 'bar' }));
+      const msg = h('p', { class: 'muted' }, '準備中…');
+      $('view').replaceChildren(h('section', {}, h('div', { class: 'page-head' }, h('h2', {}, '匯入中…')), h('div', { class: 'card' }, msg, prog, h('p', { class: 'muted small' }, '請不要關閉這個頁面。中途失敗的話資料不會有任何變更，可以重新匯入。'))));
+      try {
+        const lines = fin.vouchers.reduce((t, v) => t + v.lines.length, 0);
+        const b = await api('POST', `/api/orgs/${state.orgId}/imports`, {
+          mode, source_name: st.fileName, rename_to_file: st.rename,
+          accounts: p.accounts.map((a) => ({ code: a.code, name: a.name, has_lines: a.line_count > 0 && !a.summary, summary: a.summary })),
+          period_from: p.period?.from, period_to: p.period?.to,
+          openings: p.accounts.filter((a) => !a.summary).map((a) => ({ code: a.code, amount: a.opening })),
+          expected: fin.expected, line_count: lines, skipped_closing: fin.skipped,
+        });
+        if (mode === 'full') {
+          // 全部分錄都上傳（已匯入過的傳票由系統略過），每次最多 CHUNK_LINES 行
+          let seq = 0; let chunk = []; let n = 0;
+          const flush = async () => {
+            if (!chunk.length) return;
+            await api('POST', `/api/orgs/${state.orgId}/imports/${b.id}/lines`, { start_seq: seq, vouchers: chunk });
+            seq += n; chunk = []; n = 0;
+            prog.firstChild.style.width = `${Math.round((seq / lines) * 90)}%`;
+            msg.textContent = `上傳分錄 ${money(seq)} ／ ${money(lines)}`;
+          };
+          for (const v of fin.vouchers) {
+            if (n + v.lines.length > CHUNK_LINES) await flush();
+            chunk.push({ number: v.number, date: v.date, voucher_type: v.voucher_type, description: v.description, lines: v.lines });
+            n += v.lines.length;
+          }
+          await flush();
+        }
+        msg.textContent = '寫入傳票並過帳，接著核對每個科目的餘額…';
+        prog.firstChild.style.width = '95%';
+        st.result = await api('POST', `/api/orgs/${state.orgId}/imports/${b.id}/commit`, {});
+        state.fys = null;
+        render();
+      } catch (err) {
+        $('view').replaceChildren(h('section', {}, h('div', { class: 'page-head' }, h('h2', {}, '匯入沒有完成')),
+          h('p', { class: 'error' }, err.message), h('p', { class: 'muted' }, '資料沒有任何變更。'),
+          h('button', { class: 'btn', onclick: () => render() }, '回到預覽')));
+      }
+    }, mode === 'full' ? '開始匯入' : '建立科目');
+  }
+
+  const opt = (label, key, hint, onchange) => h('label', { class: 'field check' },
+    h('input', { type: 'checkbox', checked: st[key], onchange: async (e) => { st[key] = e.target.checked; if (onchange) await onchange(); render(); } }),
+    h('span', {}, label, hint ? h('small', { class: 'muted' }, '　' + hint) : null));
+  const kpi = (n, l, sub) => h('div', { class: 'kpi' }, h('b', {}, n), h('span', {}, l), sub ? h('small', { class: 'muted' }, sub) : null);
+
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: () => { state.imp = null; render(); } }, '← 重新選擇檔案'), h('h2', {}, '匯入預覽'), h('span', { class: 'muted' }, st.fileName)),
+    h('div', { class: 'kpis' },
+      kpi(p.period ? `${rocDateText(p.period.from)} ～ ${rocDateText(p.period.to)}` : '—', '資料期間', p.period?.guessed ? '檔案沒有標示，依傳票日期推算' : null),
+      kpi(p.accounts.length, '個科目', `新增 ${pl.counts.create}、沿用 ${pl.counts.exists + pl.counts.rename}`),
+      kpi(money(newVouchers.length), '張傳票要匯入', [fin.skipped ? `略過結轉下期 ${fin.skipped} 張` : null, dup.size ? `已匯入過 ${money(dup.size)} 張` : null].filter(Boolean).join('，') || null),
+      kpi(money(fin.lineCount), '筆分錄')),
+    h('div', { class: 'card checks' }, checks.map(([ok, t, d]) => h('div', { class: 'check-row' + (ok ? '' : ' no') },
+      h('span', { class: 'mark' }, ok ? '✓' : '✗'), h('div', {}, h('b', {}, t), h('div', { class: 'muted small pre' }, d)))),
+    fin.unbalanced.length ? h('details', { class: 'help' }, h('summary', {}, `看借貸不平衡的傳票（前 ${Math.min(10, fin.unbalanced.length)} 張）`),
+      h('ul', {}, fin.unbalanced.slice(0, 10).map((v) => h('li', {}, `${v.number}　${v.date}　借 ${money(v.debit)}／貸 ${money(v.credit)}　${v.description}`)))) : null),
+    [...p.notes, ...(plOpen ? ['有收益或費用科目一開始就有上期結餘。如果資料期間是從學年度第一天開始，這些金額會列在試算表的「以前學年度累計餘絀」'] : []),
+      ...(pl.existing_posted_vouchers && !dup.size ? [`新系統裡已經有 ${money(pl.existing_posted_vouchers)} 張已過帳的傳票。期初開帳會自動扣掉新系統在 ${p.opening_date ? rocDateText(p.opening_date) : '期初'} 已有的餘額，不會重複；但如果你已經手動輸入過開帳傳票，請先確認`] : [])]
+      .map((n) => h('p', { class: 'notice warn' }, n)),
+
+    h('h3', { class: 'sub' }, '匯入選項'),
+    h('div', { class: 'card import-opts' },
+      opt('略過年底「結轉下期」傳票（建議）', 'skipClosing', '原系統在學年度最後一天會把每個科目歸零、結轉到下一期。新系統會自動把資產負債延續到下一學年度，不需要這張傳票'),
+      opt('科目名稱以原系統為準', 'rename', '代碼相同、名稱不同時，把新系統的名稱改成原系統的', () => replan(st)),
+      typeRows.length ? h('div', { class: 'field' }, h('span', {}, '傳票種類對照'), typeRows, h('small', { class: 'muted' }, '原系統的「種類」代碼要對應到新系統的哪一種傳票。只影響傳票上顯示的種類，不影響金額')) : null),
+
+    h('h3', { class: 'sub' }, '科目對照'),
+    pl.to_control.length ? h('p', { class: 'muted small' }, `這些新系統科目底下會加上原系統的明細科目，改為統制科目：${pl.to_control.map((x) => `${x.code} ${x.name}`).join('、')}`) : null,
+    h('div', { class: 'table-wrap' }, h('table', { class: 'grid report-table' },
+      h('thead', {}, h('tr', {}, ['代碼', '原系統名稱', '新系統', '放在', h('span', { class: 'num' }, '上期結餘'), h('span', { class: 'num' }, '借方'), h('span', { class: 'num' }, '貸方'), h('span', { class: 'num' }, '期末（結轉前）')].map((t) => h('th', {}, t)))),
+      h('tbody', {}, p.accounts.map((a) => {
+        const it = itemBy[a.code] || {};
+        const exp = fin.expected.find((e) => e.code === a.code);
+        return h('tr', { class: it.error ? 'err' : a.summary ? 'sub' : '' },
+          h('td', { class: 'code' }, a.code),
+          h('td', {}, a.name, a.summary ? h('span', { class: 'pill tiny' }, '統制，明細由子科目匯入') : null, it.error ? h('div', { class: 'bad small' }, it.error) : null),
+          h('td', { class: 'nowrap' }, it.action ? h('span', { class: 'pill ' + ACTION_LABEL[it.action][1] }, ACTION_LABEL[it.action][0]) : '',
+            it.action === 'rename' ? h('div', { class: 'muted small' }, `原名：${it.existing_name}`) : null),
+          h('td', { class: 'small' }, it.parent_code ? `${it.parent_code} ${it.parent_name}` : it.action ? h('span', { class: 'muted' }, '（已存在）') : ''),
+          h('td', { class: 'num' }, balText(a.opening)), h('td', { class: 'num' }, a.debit ? money(a.debit) : ''), h('td', { class: 'num' }, a.credit ? money(a.credit) : ''),
+          h('td', { class: 'num' }, exp ? balText(exp.closing) : ''));
+      })))),
+    h('div', { class: 'v-actions sticky-actions' },
+      h('button', { class: 'btn ghost', onclick: () => { state.imp = null; render(); } }, '取消'),
+      h('button', { class: 'btn', disabled: !canAccounts, onclick: () => run('accounts'), title: '先把科目表建好，傳票之後再匯入' }, '只建立科目'),
+      h('button', { class: 'btn primary', disabled: !canFull, onclick: () => run('full'), title: canFull ? '' : '上面的檢查都通過才能匯入傳票' }, '匯入科目和傳票')));
+}
+
+function importResult(st) {
+  const r = st.result; const p = st.parsed;
+  const v = r.verify;
+  const done = () => { state.imp = null; render(); };
+  const toTrial = () => {
+    state.imp = null; state.tab = 'reports';
+    if (p.period) state.report = { kind: 'trial', showControl: true, hideZero: true, pending: p.period };
+    render();
+  };
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, r.mode === 'full' ? '匯入完成' : '科目建立完成')),
+    h('div', { class: 'card result' },
+      h('div', { class: 'big-ok' }, '✓'),
+      h('ul', {},
+        h('li', {}, `新增 ${r.accounts_created} 個科目${r.accounts_renamed ? `，修改 ${r.accounts_renamed} 個科目名稱` : ''}`),
+        r.mode === 'full' ? h('li', {}, `匯入 ${money(r.vouchers)} 張已過帳傳票（${money(r.lines)} 筆分錄）${r.opening_voucher ? '，含 1 張期初開帳傳票' : ''}`) : null,
+        r.skipped_duplicates ? h('li', {}, `${money(r.skipped_duplicates)} 張之前已匯入過，已略過`) : null),
+      v ? (v.matched === v.checked
+        ? h('p', { class: 'notice ok' }, `核對完成：${v.checked} 個科目在 ${rocDateText(v.as_of)} 的餘額，全部和原系統一致。`)
+        : [h('p', { class: 'notice bad' }, `核對時有 ${v.checked - v.matched} 個科目的餘額和原系統不同，請檢查：`),
+          h('ul', {}, v.mismatches.map((m) => h('li', {}, `${m.code} ${m.name}：原系統 ${balText(m.expected)}，新系統 ${balText(m.actual)}`)))]) : null,
+      h('div', { class: 'v-actions' }, h('button', { class: 'btn', onclick: done }, '回到匯入'), r.mode === 'full' ? h('button', { class: 'btn primary', onclick: toTrial }, '看試算表') : null)));
+}
+
+const rocDateText = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${y - 1911}/${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}`; };
 
 // ---------- 成員 ----------
 async function viewMembers() {

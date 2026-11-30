@@ -191,3 +191,33 @@ label.mini.grow { flex: 1; min-width: 240px; }
   .link { color: #000; padding: 0; }
   .pill { border: 1px solid #999; background: none !important; color: #000 !important; }
 }
+
+/* 資料匯入 */
+.import-intro ol { margin: 4px 0 12px; padding-left: 22px; display: grid; gap: 4px; }
+.import-intro p { margin: 0 0 6px; }
+.drop { margin-top: 14px; border: 2px dashed var(--line); border-radius: 12px; padding: 34px 20px; display: grid; gap: 6px; justify-items: center; text-align: center; cursor: pointer; background: var(--bg); }
+.drop:hover, .drop.over, .drop:focus-visible { border-color: var(--brand); background: var(--brand-soft); outline: none; }
+.drop-icon { font-size: 30px; color: var(--brand); line-height: 1; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 2px; }
+.kpi b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.kpi span { font-size: 13px; color: var(--muted); }
+.checks { display: grid; gap: 12px; }
+.check-row { display: flex; gap: 12px; align-items: flex-start; }
+.check-row .mark { width: 24px; height: 24px; flex: none; border-radius: 50%; display: grid; place-items: center; font-weight: 700; background: var(--ok-soft); color: var(--ok); }
+.check-row.no .mark { background: var(--bad-soft); color: var(--bad); }
+.pre { white-space: pre-line; }
+.import-opts { display: grid; gap: 14px; }
+.import-opts .field.check { align-items: flex-start; }
+.import-opts .field.check input { margin-top: 5px; }
+.type-map { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.type-map select { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.grid tr.err td { background: var(--bad-soft); }
+.sticky-actions { position: sticky; bottom: 0; background: var(--bg); padding: 14px 0; margin-top: 8px; border-top: 1px solid var(--line); }
+.progress { height: 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--line); overflow: hidden; margin: 10px 0; }
+.progress .bar { height: 100%; width: 2%; background: var(--brand); transition: width .3s; }
+.result { display: grid; gap: 12px; }
+.result ul { margin: 0; padding-left: 20px; }
+.big-ok { width: 46px; height: 46px; border-radius: 50%; background: var(--ok-soft); color: var(--ok); display: grid; place-items: center; font-size: 24px; font-weight: 700; }
+.notice.ok { background: var(--ok-soft); color: var(--ok); }
+@media print { .drop, .sticky-actions { display: none; } }

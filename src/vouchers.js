@@ -147,7 +147,7 @@ export async function list(db, org, url) {
   const limit = Math.min(Math.max(Number(p.get('limit')) || 200, 1), 500);
   return (await db.prepare(
     `SELECT v.id, v.number, v.voucher_type, v.voucher_date, v.fiscal_year, v.description, v.counterparty, v.status, v.total,
-            v.reversal_of_id, v.reversed_by_id, v.created_at, v.posted_at,
+            v.reversal_of_id, v.reversed_by_id, v.created_at, v.posted_at, v.import_batch_id,
             cu.email AS created_by_email, pu.email AS posted_by_email
      FROM vouchers v JOIN users cu ON cu.id = v.created_by LEFT JOIN users pu ON pu.id = v.posted_by
      WHERE ${where.join(' AND ')}
@@ -159,8 +159,10 @@ export async function list(db, org, url) {
 export async function detail(db, org, id) {
   const v = await db.prepare(
     `SELECT v.*, cu.email AS created_by_email, su.email AS submitted_by_email, pu.email AS posted_by_email,
-            ro.number AS reversal_of_number, rb.number AS reversed_by_number
+            ro.number AS reversal_of_number, rb.number AS reversed_by_number,
+            ib.source_name AS import_source, ib.committed_at AS imported_at
      FROM vouchers v JOIN users cu ON cu.id = v.created_by
+     LEFT JOIN import_batches ib ON ib.id = v.import_batch_id
      LEFT JOIN users su ON su.id = v.submitted_by LEFT JOIN users pu ON pu.id = v.posted_by
      LEFT JOIN vouchers ro ON ro.id = v.reversal_of_id LEFT JOIN vouchers rb ON rb.id = v.reversed_by_id
      WHERE v.id = ? AND v.org_id = ?`

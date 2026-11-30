@@ -4,6 +4,9 @@ import { getPlatformProxy } from 'wrangler';
 import { createApp } from '../src/app.js';
 import { verifyFirebaseToken } from '../src/auth.js';
 import { ensureSchema, MIGRATIONS } from '../src/schema.js';
+import { readFileSync } from 'node:fs';
+import { readXlsx } from '../public/xlsx.js';
+import { parseLedger, finalize } from '../public/gl-import.js';
 
 const PROJECT = 'test-project';
 const { privateKey, publicKey } = await crypto.subtle.generateKey(
@@ -270,6 +273,114 @@ check('日記帳依日期排序', jn.data.vouchers.every((v, i, a) => !i || a[i 
 check('日記帳金額等於試算表本期發生額', jn.data.debit === tb.data.totals.debit);
 check('A 校看不到 B 校報表', (await call('GET', `/api/orgs/${other}/reports/trial-balance?from=2026-08-01&to=2027-07-31`, accT)).status === 403);
 check('不能查別校的科目明細', (await call('GET', `${RP}/ledger?account_id=${(await call('GET', `/api/orgs/${other}/accounts`, sa)).data[3].id}&from=2026-08-01&to=2027-07-31`, viewT)).status === 400);
+
+console.log('從原系統匯入總分類帳');
+{
+  const buf = readFileSync(new URL('./fixtures/sample-old-gl.xlsx', import.meta.url));
+  const parsed = parseLedger(await readXlsx(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+  check('讀得到 Excel 裡的 12 個科目', parsed.accounts.length === 12, parsed.accounts.map((a) => a.code));
+  check('跨頁的科目接得起來、每筆餘額都和原系統一致', parsed.accounts.every((a) => !a.mismatches) && !parsed.problems.length, parsed.problems);
+  check('讀到資料期間 114/08/01～115/07/31', parsed.period.from === '2025-08-01' && parsed.period.to === '2026-07-31');
+  check('欄位標題錯位也能正確分出種類和摘要', parsed.vouchers.find((v) => v.number === 'DHS11409100015')?.lines[0].memo === '活存轉入支存/日後業務支用');
+  check('依傳票號碼把分錄組回完整傳票', parsed.vouchers.length === 26 && parsed.vouchers.every((v) => v.debit === v.credit));
+  check('認得出年底「結轉下期」傳票', parsed.vouchers.filter((v) => v.closing).length === 1);
+  const fin = finalize(parsed);
+  check('略過結轉下期後，所有傳票都平衡', fin.skipped === 1 && !fin.unbalanced.length && fin.openingBalanced);
+
+  const IMP = 'imp@mail.thvs.tp.edu.tw';
+  const impT = await token(IMP);
+  const o = await call('POST', '/api/orgs', sa, { name: '匯入測試學校', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: IMP });
+  const oid = o.data.org.id; const IP = `/api/orgs/${oid}/imports`;
+  await call('POST', `/api/orgs/${oid}/members`, impT, { email: 'acc@mail.thvs.tp.edu.tw', role: 'accountant' });
+  const accts = parsed.accounts.map((a) => ({ code: a.code, name: a.name, has_lines: a.line_count > 0 && !a.summary, summary: a.summary }));
+  check('會計不能匯入（匯入會直接過帳）', (await call('POST', `${IP}/plan`, accT, { accounts: accts })).status === 403);
+  const pl = await call('POST', `${IP}/plan`, impT, { accounts: accts, numbers: fin.vouchers.map((v) => v.number) });
+  check('科目對照：新增 7、改名 1、沿用 4', pl.status === 200 && pl.data.counts.create === 7 && pl.data.counts.rename === 1 && pl.data.counts.exists === 4, pl.data.counts);
+  check('新科目放在代碼開頭相同的上層底下', pl.data.items.find((x) => x.code === '1102101').parent_code === '1102' && pl.data.items.find((x) => x.code === '52021').parent_code === '5202');
+  check('上層原本的明細科目會改成統制科目', ['1101', '1102', '2103', '4101', '5103', '5202'].every((c) => pl.data.to_control.some((x) => x.code === c)), pl.data.to_control);
+  check('一開始沒有重複的傳票', pl.data.duplicates.length === 0 && !pl.data.errors.length);
+
+  const openings = parsed.accounts.map((a) => ({ code: a.code, amount: a.opening }));
+  const mkBatch = (extra = {}) => call('POST', IP, impT, { mode: 'full', source_name: 'sample.xlsx', accounts: accts, period_from: parsed.period.from, period_to: parsed.period.to,
+    openings, expected: fin.expected, line_count: fin.lineCount, skipped_closing: fin.skipped, ...extra });
+  const upload = async (bid, vouchers, size = 20) => {
+    let seq = 0; let chunk = []; let n = 0; const res = [];
+    const flush = async () => { if (!chunk.length) return; res.push(await call('POST', `${IP}/${bid}/lines`, impT, { start_seq: seq, vouchers: chunk })); seq += n; chunk = []; n = 0; };
+    for (const v of vouchers) { if (n + v.lines.length > size) await flush(); chunk.push({ number: v.number, date: v.date, voucher_type: v.voucher_type, description: v.description, lines: v.lines }); n += v.lines.length; }
+    await flush();
+    return res;
+  };
+  check('上期結餘不平衡就不能匯入', (await mkBatch({ openings: [...openings.slice(1), { code: openings[0].code, amount: openings[0].amount + 1 }] })).status === 400);
+  const b1 = await mkBatch();
+  check('建立匯入批次', b1.status === 201, b1.data);
+  const half = await upload(b1.data.id, fin.vouchers.slice(0, 10));
+  check('分段上傳分錄', half.every((r) => r.status === 200), half.map((r) => r.data));
+  check('還沒傳完不能確認匯入', (await call('POST', `${IP}/${b1.data.id}/commit`, impT, {})).status === 409);
+  const unbal = await call('POST', `${IP}/${b1.data.id}/lines`, impT, { start_seq: 40, vouchers: [{ number: 'BAD1', date: '2025-09-01', voucher_type: 'transfer', description: 'x', lines: [{ code: '5201', debit: 10 }, { code: '11011', credit: 9 }] }] });
+  check('不平衡的傳票上傳時就擋下', unbal.status === 400, unbal.data);
+  await upload(b1.data.id, fin.vouchers);
+  const [c1, c2] = await Promise.all([call('POST', `${IP}/${b1.data.id}/commit`, impT, {}), call('POST', `${IP}/${b1.data.id}/commit`, impT, {})]);
+  const ok = [c1, c2].find((r) => r.status === 200);
+  check('同時按兩次確認只會匯入一次', !!ok && [c1, c2].filter((r) => r.status === 200).length === 1, [c1.status, c2.status, c1.data, c2.data]);
+  check('匯入 25 張傳票加 1 張期初開帳傳票', ok?.data.vouchers === 26 && !!ok.data.opening_voucher, ok?.data);
+  check('匯入後核對：每個科目餘額都和原系統一致', ok?.data.verify.checked === 12 && ok.data.verify.matched === 12, ok?.data.verify);
+
+  const AC = Object.fromEntries((await call('GET', `/api/orgs/${oid}/accounts`, impT)).data.map((a) => [a.code, a]));
+  check('科目依原系統建好（含名稱）', AC['1102101']?.name === '支票存款-範例銀行(支)#1234' && AC['1303'].name === '房屋及建築物' && AC['1102'].is_postable === 0);
+  const tb = await call('GET', `/api/orgs/${oid}/reports/trial-balance?from=2025-08-01&to=2026-07-31`, impT);
+  const TB = Object.fromEntries(tb.data.rows.map((r) => [r.code, r]));
+  check('114 學年度試算表平衡', tb.data.balanced, tb.data.totals);
+  check('期初餘額出現在試算表的期初欄', TB['1102201'].opening === 2000000 && TB['3101'].opening === -20000000);
+  check('期末餘額和原系統結轉前一致', TB['1102201'].closing === fin.expected.find((e) => e.code === '1102201').closing && TB['41011'].closing === -9450000);
+  const tb115 = await call('GET', `/api/orgs/${oid}/reports/trial-balance?from=2026-08-01&to=2027-07-31`, impT);
+  const T5 = Object.fromEntries(tb115.data.rows.map((r) => [r.code, r]));
+  check('115 學年度自動接上：資產延續、收支歸零', tb115.data.balanced && T5['1102201'].opening === TB['1102201'].closing && T5['41011'].opening === 0, [T5['1102201'].opening, T5['41011'].opening]);
+  const vl = await call('GET', `/api/orgs/${oid}/vouchers?status=posted&q=DHS11409100015`, impT);
+  check('匯入的傳票保留原系統號碼、狀態是已過帳', vl.data.length === 1 && vl.data[0].import_batch_id);
+  const vd = await call('GET', `/api/orgs/${oid}/vouchers/${vl.data[0].id}`, impT);
+  check('傳票上看得到是哪個檔案匯入的', vd.data.import_source === 'sample.xlsx' && vd.data.lines.length === 2);
+  let blocked = 0;
+  for (const sql of [`DELETE FROM vouchers WHERE id = '${vl.data[0].id}'`, `DELETE FROM gl_entries WHERE voucher_id = '${vl.data[0].id}'`, `UPDATE gl_entries SET debit = 1 WHERE voucher_id = '${vl.data[0].id}'`]) {
+    try { await env.DB.prepare(sql).run(); } catch { blocked++; }
+  }
+  check('匯入的資料一樣改不了、刪不掉', blocked === 3);
+
+  const pl2 = await call('POST', `${IP}/plan`, impT, { accounts: accts, numbers: fin.vouchers.map((v) => v.number) });
+  check('再匯入同一個檔案：會發現 25 張已存在', pl2.data.duplicates.length === 25 && pl2.data.counts.create === 0, pl2.data.counts);
+  const b2 = await mkBatch(); await upload(b2.data.id, fin.vouchers);
+  const c3 = await call('POST', `${IP}/${b2.data.id}/commit`, impT, {});
+  check('重複的傳票會略過、也不會重複開帳', c3.status === 200 && c3.data.skipped_duplicates === 25 && c3.data.vouchers === 0 && !c3.data.opening_voucher && c3.data.verify.matched === 12, c3.data);
+
+  check('只能復原最近一次的匯入', (await call('POST', `${IP}/${b1.data.id}/rollback`, impT, { reason: '測試' })).status === 409);
+  check('復原要寫原因', (await call('POST', `${IP}/${b2.data.id}/rollback`, impT, {})).status === 400);
+  check('復原最近一次', (await call('POST', `${IP}/${b2.data.id}/rollback`, impT, { reason: '測試' })).status === 200);
+  const rb = await call('POST', `${IP}/${b1.data.id}/rollback`, impT, { reason: '匯錯檔案' });
+  check('整批復原：刪掉 26 張匯入的傳票', rb.status === 200 && rb.data.deleted_vouchers === 26, rb.data);
+  const tbAfter = await call('GET', `/api/orgs/${oid}/reports/trial-balance?from=2025-08-01&to=2026-07-31`, impT);
+  check('復原後總分類帳是空的', tbAfter.data.totals.debit === 0 && tbAfter.data.rows.every((r) => !r.opening));
+  check('復原過的不能再復原', (await call('POST', `${IP}/${b1.data.id}/rollback`, impT, { reason: 'x' })).status === 409);
+
+  const b3 = await mkBatch(); await upload(b3.data.id, fin.vouchers, 2000);
+  const c4 = await call('POST', `${IP}/${b3.data.id}/commit`, impT, {});
+  check('復原後可以重新匯入', c4.status === 200 && c4.data.vouchers === 26 && c4.data.verify.matched === 12, c4.data);
+  await call('POST', `/api/orgs/${oid}/members`, impT, { email: 'appr@mail.thvs.tp.edu.tw', role: 'approver' });
+  const apprT = await token('appr@mail.thvs.tp.edu.tw');
+  const rev = await call('POST', `/api/orgs/${oid}/vouchers/${(await call('GET', `/api/orgs/${oid}/vouchers?q=DHS11409100015`, impT)).data[0].id}/reverse`, apprT, { reason: '測試', voucher_date: '2026-08-05' });
+  check('匯入的傳票也可以沖銷', rev.status === 200, rev.data);
+  check('有傳票被沖銷後就不能整批復原', (await call('POST', `${IP}/${b3.data.id}/rollback`, impT, { reason: 'x' })).status === 409);
+  const hist = await call('GET', IP, impT);
+  check('匯入紀錄', hist.data.length === 3 && hist.data[0].can_rollback && hist.data.filter((h) => h.status === 'rolled_back').length === 2);
+  const aud = await call('GET', `/api/orgs/${oid}/audit`, impT);
+  check('匯入和復原都寫入稽核紀錄', aud.data.filter((a) => a.entity === 'import').length === 5);
+
+  // 科目有問題的情況
+  const bad = await call('POST', `${IP}/plan`, impT, { accounts: [{ code: '9101', name: '不明科目', has_lines: true }, { code: '1102201', name: 'x', has_lines: true }, { code: '110220101', name: '子', has_lines: true }] });
+  check('找不到上層、或已記帳的科目底下要再開子科目，都會列出問題', bad.data.errors.length === 3, bad.data.errors);
+  const ao = await call('POST', IP, impT, { mode: 'accounts', accounts: [{ code: '1102301', name: '定期存款-範例銀行' }] });
+  const aoc = await call('POST', `${IP}/${ao.data.id}/commit`, impT, {});
+  check('也可以只建立科目', aoc.status === 200 && aoc.data.accounts_created === 1, aoc.data);
+  check('別校的管理員不能匯入這所學校', (await call('POST', `${IP}/plan`, adminT, { accounts: accts })).status === 403);
+}
 
 await dispose();
 console.log(`\n通過 ${pass} 項，失敗 ${fail} 項`);

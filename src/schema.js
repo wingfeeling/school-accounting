@@ -247,6 +247,78 @@ WHEN (SELECT org_id FROM accounts WHERE id = NEW.account_id) IS NOT NEW.org_id
 BEGIN SELECT RAISE(ABORT, 'line account/voucher must belong to the same org'); END;
 `,
   },
+  {
+    name: '0003_imports',
+    sql: String.raw`
+-- 第四步：從原會計系統匯入總分類帳
+-- 匯入的傳票直接是「已過帳」，並標記來自哪一次匯入。匯入可以整批復原（只限最近一次），
+-- 復原時資料庫只允許刪除「正在復原中」那一批的傳票，其他任何已過帳資料仍然刪不掉。
+
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE import_batches (
+  id            TEXT PRIMARY KEY,
+  org_id        TEXT NOT NULL REFERENCES orgs(id),
+  mode          TEXT NOT NULL CHECK (mode IN ('accounts','full')),   -- 只建立科目／科目＋傳票
+  status        TEXT NOT NULL DEFAULT 'staging' CHECK (status IN ('staging','committed','rolling_back','rolled_back','abandoned')),
+  source_name   TEXT,
+  period_from   TEXT,
+  period_to     TEXT,
+  line_count    INTEGER NOT NULL DEFAULT 0,
+  request_json  TEXT NOT NULL,          -- 科目、期初餘額、預期期末餘額、選項
+  result_json   TEXT,                   -- 匯入結果與核對結果
+  created_by    TEXT NOT NULL REFERENCES users(id),
+  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  committed_at  TEXT,
+  rolled_back_by TEXT REFERENCES users(id),
+  rolled_back_at TEXT
+);
+CREATE INDEX idx_import_org ON import_batches(org_id, created_at);
+
+-- 上傳中的分錄（暫存區）：全部傳完、按下確認後才一次寫入傳票
+CREATE TABLE import_lines (
+  batch_id     TEXT NOT NULL REFERENCES import_batches(id),
+  seq          INTEGER NOT NULL,
+  number       TEXT NOT NULL,
+  voucher_date TEXT NOT NULL,
+  fiscal_year  INTEGER NOT NULL,
+  voucher_type TEXT NOT NULL,
+  description  TEXT NOT NULL,
+  account_code TEXT NOT NULL,
+  debit        INTEGER NOT NULL DEFAULT 0,
+  credit       INTEGER NOT NULL DEFAULT 0,
+  memo         TEXT,
+  PRIMARY KEY (batch_id, seq)
+);
+CREATE INDEX idx_import_lines_number ON import_lines(batch_id, number);
+
+ALTER TABLE vouchers ADD COLUMN import_batch_id TEXT REFERENCES import_batches(id);
+CREATE INDEX idx_vouchers_import ON vouchers(import_batch_id);
+ALTER TABLE accounts ADD COLUMN import_batch_id TEXT;
+
+-- 原本的「不能刪除」保護，加上唯一的例外：正在復原中的匯入批次
+DROP TRIGGER gl_no_delete;
+CREATE TRIGGER gl_no_delete BEFORE DELETE ON gl_entries
+WHEN (SELECT b.status FROM vouchers v JOIN import_batches b ON b.id = v.import_batch_id WHERE v.id = OLD.voucher_id) IS NOT 'rolling_back'
+BEGIN SELECT RAISE(ABORT, 'gl_entries is append-only'); END;
+
+DROP TRIGGER vouchers_no_delete;
+CREATE TRIGGER vouchers_no_delete BEFORE DELETE ON vouchers
+WHEN (SELECT status FROM import_batches WHERE id = OLD.import_batch_id) IS NOT 'rolling_back'
+BEGIN SELECT RAISE(ABORT, 'vouchers cannot be deleted; void or reverse instead'); END;
+
+DROP TRIGGER lines_locked_delete;
+CREATE TRIGGER lines_locked_delete BEFORE DELETE ON voucher_lines
+WHEN (SELECT status FROM vouchers WHERE id = OLD.voucher_id) <> 'draft'
+  AND (SELECT b.status FROM vouchers v JOIN import_batches b ON b.id = v.import_batch_id WHERE v.id = OLD.voucher_id) IS NOT 'rolling_back'
+BEGIN SELECT RAISE(ABORT, 'lines of posted vouchers are immutable'); END;
+
+-- 匯入的分錄也只能記在明細科目
+CREATE TRIGGER lines_postable_account BEFORE INSERT ON voucher_lines
+WHEN (SELECT is_postable FROM accounts WHERE id = NEW.account_id) IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'lines must use a postable account'); END;
+`,
+  },
 ];
 
 // 把一份 SQL 切成單一敘述。觸發器的 BEGIN…END 都寫在同一行，所以用「行尾分號」切開即可。
