@@ -319,6 +319,13 @@ WHEN (SELECT is_postable FROM accounts WHERE id = NEW.account_id) IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'lines must use a postable account'); END;
 `,
   },
+  {
+    name: '0004_import_report',
+    sql: String.raw`
+-- 匯入時「不能匯入」的問題報告（科目、傳票、期初開帳），之後可以從匯入紀錄再匯出 Excel
+ALTER TABLE import_batches ADD COLUMN report_json TEXT;
+`,
+  },
 ];
 
 // 把一份 SQL 切成單一敘述。觸發器的 BEGIN…END 都寫在同一行，所以用「行尾分號」切開即可。

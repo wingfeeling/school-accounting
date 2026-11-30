@@ -6,7 +6,8 @@ import { verifyFirebaseToken } from '../src/auth.js';
 import { ensureSchema, MIGRATIONS } from '../src/schema.js';
 import { readFileSync } from 'node:fs';
 import { readXlsx } from '../public/xlsx.js';
-import { parseLedger, finalize } from '../public/gl-import.js';
+import { parseLedger, finalize, classify, reportSheets } from '../public/gl-import.js';
+import { writeXlsx } from '../public/xlsx-write.js';
 
 const PROJECT = 'test-project';
 const { privateKey, publicKey } = await crypto.subtle.generateKey(
@@ -310,7 +311,7 @@ console.log('從原系統匯入總分類帳');
     await flush();
     return res;
   };
-  check('上期結餘不平衡就不能匯入', (await mkBatch({ openings: [...openings.slice(1), { code: openings[0].code, amount: openings[0].amount + 1 }] })).status === 400);
+  check('上期結餘不平衡也可以建立匯入批次（確認時不建立期初開帳、列入問題報告）', (await mkBatch({ openings: [...openings.slice(1), { code: openings[0].code, amount: openings[0].amount + 1 }] })).status === 201);
   const b1 = await mkBatch();
   check('建立匯入批次', b1.status === 201, b1.data);
   const half = await upload(b1.data.id, fin.vouchers.slice(0, 10));
@@ -375,11 +376,94 @@ console.log('從原系統匯入總分類帳');
 
   // 科目有問題的情況
   const bad = await call('POST', `${IP}/plan`, impT, { accounts: [{ code: '9101', name: '不明科目', has_lines: true }, { code: '1102201', name: 'x', has_lines: true }, { code: '110220101', name: '子', has_lines: true }] });
-  check('找不到上層、或已記帳的科目底下要再開子科目，都會列出問題', bad.data.errors.length === 3, bad.data.errors);
-  const ao = await call('POST', IP, impT, { mode: 'accounts', accounts: [{ code: '1102301', name: '定期存款-範例銀行' }] });
+  check('找不到上層、或已記帳的科目底下要再開子科目，都會列出問題', bad.data.errors.length === 2 && bad.data.errors.some((e) => e.startsWith('9101')) && bad.data.errors.some((e) => e.startsWith('110220101')), bad.data.errors);
+  check('子科目建立不了時，上層科目照樣可以記帳', !bad.data.post_errors.length && bad.data.items.find((x) => x.code === '1102201').postable, bad.data);
+  const ao = await call('POST', IP, impT, { mode: 'accounts', accounts: [{ code: '1102301', name: '定期存款-範例銀行' }, { code: '9101', name: '不明科目' }, { code: '910101', name: '不明子科目' }] });
+  check('只建立科目：有建立不了的科目也不擋下', ao.status === 201, ao.data);
   const aoc = await call('POST', `${IP}/${ao.data.id}/commit`, impT, {});
-  check('也可以只建立科目', aoc.status === 200 && aoc.data.accounts_created === 1, aoc.data);
+  check('只建立科目：建立可以建立的，其餘略過', aoc.status === 200 && aoc.data.accounts_created === 1 && aoc.data.accounts_failed === 2, aoc.data);
+  const pl9 = await call('POST', `${IP}/plan`, impT, { accounts: [{ code: '9101', name: '不明科目' }, { code: '910101', name: '不明子科目' }] });
+  check('上層建立不了，子科目也不會被放到別的地方', /上層科目 9101/.test(pl9.data.items.find((x) => x.code === '910101').error), pl9.data.items);
   check('別校的管理員不能匯入這所學校', (await call('POST', `${IP}/plan`, adminT, { accounts: accts })).status === 403);
+}
+
+console.log('部分匯入與問題報告');
+{
+  const buf = readFileSync(new URL('./fixtures/sample-old-gl.xlsx', import.meta.url));
+  const full = parseLedger(await readXlsx(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+  // 模擬：匯出時漏了 21031 應付帳款（傳票的另一邊不在檔案裡、上期結餘也不平衡）
+  const DROP = '21031';
+  const parsed = { ...full, accounts: full.accounts.filter((a) => a.code !== DROP),
+    vouchers: full.vouchers.map((v) => { const lines = v.lines.filter((l) => l.code !== DROP); return { ...v, lines, debit: lines.reduce((t, l) => t + l.debit, 0), credit: lines.reduce((t, l) => t + l.credit, 0) }; }) };
+  parsed.opening = { debit: full.opening.debit, credit: full.opening.credit - 120000 };
+  const fin = finalize(parsed);
+  check('少了一個科目：有傳票不平衡、上期結餘不平衡', fin.unbalanced.length > 0 && !fin.openingBalanced, fin.unbalanced.length);
+
+  const IMP = 'imp2@mail.thvs.tp.edu.tw';
+  const impT = await token(IMP);
+  const o = await call('POST', '/api/orgs', sa, { name: '部分匯入測試學校', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: IMP });
+  const oid = o.data.org.id; const IP = `/api/orgs/${oid}/imports`;
+  // 新系統先把 5202 停用 → 原系統的 52021 建立不了
+  const A0 = Object.fromEntries((await call('GET', `/api/orgs/${oid}/accounts`, impT)).data.map((a) => [a.code, a]));
+  const off = await call('PATCH', `/api/orgs/${oid}/accounts/${A0['5202'].id}`, impT, { is_active: false });
+  check('（準備）停用 5202', off.status === 200, off.data);
+
+  const accts = parsed.accounts.map((a) => ({ code: a.code, name: a.name, has_lines: a.line_count > 0 && !a.summary, summary: a.summary }));
+  const pl = await call('POST', `${IP}/plan`, impT, { accounts: accts, numbers: fin.vouchers.map((v) => v.number) });
+  check('科目對照：52021 建立不了，其他照常', pl.status === 200 && pl.data.errors.length === 1 && pl.data.errors[0].startsWith('52021') && pl.data.counts.failed === 1, pl.data.errors);
+  const cls = classify(parsed, fin, pl.data, pl.data.duplicates);
+  const unbalNums = new Set(fin.unbalanced.map((v) => v.number));
+  const uses52021 = fin.vouchers.filter((v) => v.lines.some((l) => l.code === '52021'));
+  check('不平衡和用到 52021 的傳票都不匯入，其他都可以匯入',
+    cls.skipped.length === new Set([...unbalNums, ...uses52021.map((v) => v.number)]).size && cls.importable.length === fin.vouchers.length - cls.skipped.length && cls.importable.every((v) => v.debit === v.credit),
+    [cls.skipped.length, cls.importable.length]);
+  const cats = new Set(cls.issues.map((x) => x.category));
+  check('問題報告：科目、傳票、期初開帳都有列出', ['科目建立不了', '傳票用到有問題的科目', '傳票借貸不平衡', '期初開帳傳票未建立'].every((c) => cats.has(c)), [...cats]);
+  check('問題報告每一筆都有說明和處理建議', cls.issues.every((x) => x.detail && x.hint));
+  check('未匯入的分錄都列在明細裡', cls.lines.length === cls.skipped.reduce((t, x) => t + x.voucher.lines.length, 0));
+
+  const b = await call('POST', IP, impT, { mode: 'full', source_name: 'partial.xlsx', accounts: accts, period_from: parsed.period.from, period_to: parsed.period.to,
+    openings: parsed.accounts.map((a) => ({ code: a.code, amount: a.opening })), expected: fin.expected, line_count: cls.importLines + 2,
+    skipped_closing: fin.skipped, skipped_problem: cls.skipped.length, report: { issues: cls.issues, lines: cls.lines } });
+  check('有問題也可以建立匯入批次', b.status === 201, b.data);
+  const ups = [];
+  let seq = 0;
+  for (const v of cls.importable) {
+    ups.push(await call('POST', `${IP}/${b.data.id}/lines`, impT, { start_seq: seq, vouchers: [{ number: v.number, date: v.date, voucher_type: v.voucher_type, description: v.description, lines: v.lines.map(({ code, debit, credit, memo }) => ({ code, debit, credit, memo })) }] }));
+    seq += v.lines.length;
+  }
+  // 最後一道把關：預覽之後才出問題的傳票（記在統制科目 1101 上）
+  ups.push(await call('POST', `${IP}/${b.data.id}/lines`, impT, { start_seq: seq, vouchers: [{ number: 'LATE-1', date: '2025-09-01', voucher_type: 'transfer', description: '記在統制科目', lines: [{ code: '1101', debit: 5 }, { code: '11011', credit: 5 }] }] }));
+  check('上傳可以匯入的傳票', ups.every((r) => r.status === 200), ups.filter((r) => r.status !== 200).map((r) => r.data));
+  const c = await call('POST', `${IP}/${b.data.id}/commit`, impT, {});
+  check('部分匯入成功', c.status === 200, c.data);
+  check('匯入可以匯入的傳票、略過有問題的', c.data.vouchers === cls.importable.length && c.data.skipped_problem === cls.skipped.length + 1, c.data);
+  check('上期結餘不平衡：不建立期初開帳傳票，列入問題', !c.data.opening_voucher && c.data.opening_skipped && c.data.issues.some((x) => x.category === '期初開帳傳票未建立'), c.data.issues);
+  check('最後把關略過的傳票也列入問題', c.data.issues.some((x) => x.number === 'LATE-1' && /1101/.test(x.detail)), c.data.issues);
+  check('52021 沒有建立，其他科目照常建立', c.data.accounts_failed === 1 && c.data.accounts_created === pl.data.counts.create, c.data);
+  const tb = await call('GET', `/api/orgs/${oid}/reports/trial-balance?from=2025-08-01&to=2026-07-31`, impT);
+  check('部分匯入後試算表仍然平衡', tb.data.balanced, tb.data.totals);
+
+  const hist = await call('GET', IP, impT);
+  check('匯入紀錄看得到有問題報告', hist.data[0].issue_count > 0 && hist.data[0].result.skipped_problem === cls.skipped.length + 1 && !hist.data[0].result.issues, hist.data[0]);
+  const rep = await call('GET', `${IP}/${b.data.id}/report`, impT);
+  check('之後可以再取得問題報告（期初以實際結果為準，不重複）', rep.status === 200 && rep.data.issues.filter((x) => x.category === '期初開帳傳票未建立').length === 1 && rep.data.lines.length === cls.lines.length && rep.data.issues.some((x) => x.number === 'LATE-1'), rep.data.issues.map((x) => x.category));
+  check('會計不能看匯入問題報告', (await call('GET', `${IP}/${b.data.id}/report`, accT)).status === 403);
+
+  const xbytes = writeXlsx(reportSheets(rep.data, { school: '部分匯入測試學校', source: 'partial.xlsx', period: parsed.period, status: '已匯入' }));
+  const sheets = await readXlsx(xbytes.buffer.slice(xbytes.byteOffset, xbytes.byteOffset + xbytes.byteLength));
+  const list = sheets.find((x) => x.name === '問題清單');
+  check('問題報告匯出成 Excel：三個工作表', sheets.map((x) => x.name).join() === '摘要,問題清單,未匯入分錄明細', sheets.map((x) => x.name));
+  check('Excel 的問題清單有備註（處理建議）欄，筆數正確', list.rows[0].at(-1) === '備註（處理建議）' && list.rows.length === rep.data.issues.length + 1, list.rows[0]);
+  check('Excel 金額是數字、可以加總', list.rows.slice(1).some((r) => typeof r[7] === 'number' && r[7] > 0));
+  const det = sheets.find((x) => x.name === '未匯入分錄明細');
+  check('Excel 的未匯入分錄明細', det.rows.length === cls.lines.length + 1);
+
+  // 修正問題（啟用 5202）後，重新匯入同一個檔案：已匯入的略過，只補之前不能匯入的部分
+  await call('PATCH', `/api/orgs/${oid}/accounts/${A0['5202'].id}`, impT, { is_active: true });
+  const pl2 = await call('POST', `${IP}/plan`, impT, { accounts: accts, numbers: fin.vouchers.map((v) => v.number) });
+  const cls2 = classify(parsed, fin, pl2.data, pl2.data.duplicates);
+  check('修正後重新匯入：已匯入的不再列入、52021 可以建立', !pl2.data.errors.length && cls2.importable.length === uses52021.filter((v) => !unbalNums.has(v.number)).length, [pl2.data.errors, cls2.importable.length]);
 }
 
 await dispose();

@@ -206,6 +206,13 @@ label.mini.grow { flex: 1; min-width: 240px; }
 .check-row { display: flex; gap: 12px; align-items: flex-start; }
 .check-row .mark { width: 24px; height: 24px; flex: none; border-radius: 50%; display: grid; place-items: center; font-weight: 700; background: var(--ok-soft); color: var(--ok); }
 .check-row.no .mark { background: var(--bad-soft); color: var(--bad); }
+.check-row.warn .mark { background: var(--warn-soft); color: var(--warn); }
+.report-head { margin-top: 22px; align-items: center; }
+.report-head h3.sub { margin: 0; }
+.issues-wrap { max-height: 520px; }
+.issues td { vertical-align: top; }
+.issues td:nth-child(7), .issues td:nth-child(8) { min-width: 220px; }
+.issues-wrap .pad { padding: 8px 12px; margin: 0; }
 .pre { white-space: pre-line; }
 .import-opts { display: grid; gap: 14px; }
 .import-opts .field.check { align-items: flex-start; }

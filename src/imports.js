@@ -54,6 +54,10 @@ function parseAccounts(raw) {
 //   代碼已存在 → 沿用（可選擇改成原系統的名稱）
 //   代碼不存在 → 新增，放在「代碼開頭相同、而且最長」的科目底下（例如 1102101 放在 1102 銀行存款底下）
 //   上層原本是明細科目 → 改成統制科目；但如果上層已經有傳票使用，就不能這樣做
+//
+// 有問題的科目不會擋下整批匯入：
+//   error      ：這個科目建立不了（例如找不到上層），只略過這個科目（和它底下的子科目）
+//   post_error ：科目在，但不能直接記帳（例如是統制科目、已停用），用到它的傳票會略過
 export async function planAccounts(db, org, fileAccounts, { renameToFile = true } = {}) {
   const existing = (await db.prepare(
     'SELECT id, code, name, category, normal_balance, parent_id, level, is_postable, is_active FROM accounts WHERE org_id = ?'
@@ -63,60 +67,73 @@ export async function planAccounts(db, org, fileAccounts, { renameToFile = true 
 
   const sorted = [...fileAccounts].sort((a, b) => a.code.length - b.code.length || (a.code < b.code ? -1 : 1));
   const fileCodes = new Set(sorted.map((a) => a.code));
-  const prefixes = new Set();
-  for (const a of sorted) for (let len = 1; len < a.code.length; len++) prefixes.add(a.code.slice(0, len));
-  const hasFileChild = (code) => prefixes.has(code);
   const items = new Map();
   const toControl = new Map(); // 會被改成統制科目的既有科目
+  const failed = new Map(); // 建立不了的科目代碼 → 名稱
 
   for (const fa of sorted) {
-    const it = { code: fa.code, file_name: fa.name, has_lines: fa.has_lines, summary: fa.summary, error: null };
+    const it = { code: fa.code, file_name: fa.name, has_lines: fa.has_lines, summary: fa.summary, error: null, post_error: null };
     items.set(fa.code, it);
     const ex = byCode.get(fa.code);
     if (ex?.existing) {
       it.action = ex.name === fa.name ? 'exists' : renameToFile ? 'rename' : 'exists';
       it.id = ex.id; it.existing_name = ex.name; it.category = ex.category;
-      if (!ex.is_active && (fa.has_lines || hasFileChild(fa.code))) it.error = '這個科目在新系統已停用，請先到「會計科目」啟用';
-      else if (fa.has_lines && !ex.is_postable && !toControl.has(ex.id)) it.error = '這個科目在新系統是統制科目，不能直接記帳';
-      else if (fa.has_lines && hasFileChild(fa.code)) it.error = '這個科目底下還有子科目，不能直接記帳';
       continue;
     }
-    // 找上層：代碼開頭相同、最長的（既有科目或這次要新增的科目）
-    let parent = null;
-    for (let len = fa.code.length - 1; len >= 1 && !parent; len--) parent = byCode.get(fa.code.slice(0, len)) || null;
     it.action = 'create';
-    if (!parent) { it.error = `找不到上層科目（新系統沒有代碼開頭為 ${fa.code[0]} 的科目）`; continue; }
+    const fail = (msg) => { it.error = msg; failed.set(fa.code, fa.name); };
+    // 找上層：代碼開頭相同、最長的（既有科目或這次要新增的科目）；如果最近的上層這次建立不了，這個科目也不能建
+    let parent = null, blocked = null;
+    for (let len = fa.code.length - 1; len >= 1 && !parent && !blocked; len--) {
+      const c = fa.code.slice(0, len);
+      if (failed.has(c)) blocked = c; else parent = byCode.get(c) || null;
+    }
+    if (blocked) { fail(`上層科目 ${blocked} ${failed.get(blocked)} 建立不了，所以這個科目也不能建立`); continue; }
+    if (!parent) { fail(`找不到上層科目（新系統沒有代碼開頭為 ${fa.code[0]} 的科目）`); continue; }
     it.parent_code = parent.code; it.parent_name = parent.name;
     it.category = parent.category;
-    if (!parent.is_active) { it.error = `上層科目 ${parent.code} ${parent.name} 已停用`; continue; }
+    if (!parent.is_active) { fail(`上層科目 ${parent.code} ${parent.name} 已停用`); continue; }
     if (parent.existing && parent.is_postable) {
-      if (used.has(parent.id)) { it.error = `上層科目 ${parent.code} ${parent.name} 已經有傳票使用，不能在底下新增子科目`; continue; }
-      if (fileCodes.has(parent.code) && items.get(parent.code)?.has_lines) { it.error = `上層科目 ${parent.code} 也有直接記帳的分錄`; continue; }
+      if (used.has(parent.id)) { fail(`上層科目 ${parent.code} ${parent.name} 已經有傳票使用，不能在底下新增子科目`); continue; }
+      if (fileCodes.has(parent.code) && items.get(parent.code)?.has_lines) { fail(`上層科目 ${parent.code} ${parent.name} 在原系統也有直接記帳的分錄，新系統的統制科目不能記帳`); continue; }
       toControl.set(parent.id, { code: parent.code, name: parent.name });
     }
     const acc = {
       id: uuid(), code: fa.code, name: fa.name, category: parent.category, normal_balance: parent.normal_balance,
-      parent_id: parent.id, level: parent.level + 1, is_postable: hasFileChild(fa.code) ? 0 : 1, is_active: 1, existing: false,
+      parent_id: parent.id, level: parent.level + 1, is_postable: 1, is_active: 1, existing: false,
     };
-    if (!parent.existing && parent.is_postable) { parent.is_postable = 0; }
+    // 新增的上層科目有了子科目，就變成統制科目
+    if (!parent.existing && parent.is_postable) parent.is_postable = 0;
     byCode.set(fa.code, acc);
     it.id = acc.id; it.new = acc;
   }
-  // 新增科目如果後來有子科目，要變成統制科目
-  for (const it of items.values()) if (it.new && hasFileChild(it.code)) it.new.is_postable = 0;
-  for (const it of items.values()) if (it.new && it.has_lines && !it.new.is_postable) it.error ||= '這個科目底下還有子科目，不能直接記帳';
+
+  const canPost = (a) => !!a && a.is_postable && a.is_active && !toControl.has(a.id);
+  for (const it of items.values()) {
+    if (it.error || it.summary) continue;
+    const a = byCode.get(it.code);
+    it.postable = canPost(a);
+    if (it.postable) continue;
+    it.post_error = !a.is_active ? '這個科目在新系統已停用，請先到「會計科目」啟用'
+      : (a.existing && !toControl.has(a.id) && !a.is_postable) ? '這個科目在新系統是統制科目，不能直接記帳'
+      : '這個科目底下有子科目（統制科目），不能直接記帳';
+  }
 
   const list = [...items.values()].sort((a, b) => (a.code < b.code ? -1 : 1));
   return {
     items: list,
     to_control: [...toControl.values()],
+    // 建立不了的科目
     errors: list.filter((x) => x.error).map((x) => `${x.code} ${x.file_name}：${x.error}`),
+    // 有分錄、但不能直接記帳的科目
+    post_errors: list.filter((x) => x.post_error && x.has_lines).map((x) => `${x.code} ${x.file_name}：${x.post_error}`),
     counts: {
       create: list.filter((x) => x.action === 'create' && !x.error).length,
       exists: list.filter((x) => x.action === 'exists').length,
       rename: list.filter((x) => x.action === 'rename').length,
+      failed: list.filter((x) => x.error).length,
     },
-    postableCodes: new Set([...byCode.values()].filter((a) => a.is_postable && a.is_active && !toControl.has(a.id)).map((a) => a.code)),
+    postableCodes: new Set([...byCode.values()].filter(canPost).map((a) => a.code)),
   };
 }
 
@@ -136,6 +153,54 @@ export async function plan(db, org, body) {
   return { ...rest, duplicates, existing_posted_vouchers: posted };
 }
 
+// ---------- 問題報告 ----------
+// 瀏覽器在預覽時整理出的「不能匯入」清單，跟著批次存起來，之後在匯入紀錄裡還可以再匯出 Excel。
+// 只保留固定欄位，字串截短；太大的話只留前面的部分並標記 truncated。
+const MAX_REPORT_BYTES = 1_500_000;
+const LEVELS = new Set(['skip', 'warn']);
+const text = (v, max) => (v == null ? '' : String(v).slice(0, max));
+const amt = (v) => (Number.isInteger(v) && Math.abs(v) <= MAX_AMOUNT ? v : 0);
+function cleanIssue(x) {
+  return {
+    level: LEVELS.has(x?.level) ? x.level : 'skip', category: text(x?.category, 40), code: text(x?.code, 20), name: text(x?.name, 100),
+    number: text(x?.number, 60), date: text(x?.date, 10), debit: amt(x?.debit), credit: amt(x?.credit), where: text(x?.where, 80),
+    detail: text(x?.detail, 600), hint: text(x?.hint, 300), source: x?.source === 'opening' ? 'opening' : undefined,
+  };
+}
+function cleanLine(x) {
+  return {
+    number: text(x?.number, 60), date: text(x?.date, 10), code: text(x?.code, 20), name: text(x?.name, 100), memo: text(x?.memo, 200),
+    debit: amt(x?.debit), credit: amt(x?.credit), where: text(x?.where, 80), reason: text(x?.reason, 300),
+  };
+}
+function cleanReport(r) {
+  if (!r || typeof r !== 'object') return null;
+  const issues = (Array.isArray(r.issues) ? r.issues : []).slice(0, 20000).map(cleanIssue);
+  const lines = (Array.isArray(r.lines) ? r.lines : []).slice(0, 50000).map(cleanLine);
+  const out = { issues, lines, truncated: !!r.truncated || issues.length < (r.issues?.length || 0) || lines.length < (r.lines?.length || 0) };
+  while (JSON.stringify(out).length > MAX_REPORT_BYTES && (out.lines.length || out.issues.length)) {
+    if (out.lines.length) out.lines.length = Math.floor(out.lines.length * 0.7);
+    else out.issues.length = Math.floor(out.issues.length * 0.7);
+    out.truncated = true;
+  }
+  return out;
+}
+
+// 一次匯入的完整問題報告：預覽時的問題 ＋ 確認匯入時才知道的問題（期初開帳、最後把關略過的傳票）
+export async function getReport(db, org, batchId) {
+  const b = await getBatch(db, org, batchId);
+  if (!['committed', 'rolled_back'].includes(b.status)) throw new HttpError(409, '這次匯入還沒有完成');
+  const rep = b.report_json ? JSON.parse(b.report_json) : { issues: [], lines: [], truncated: false };
+  const result = b.result_json ? JSON.parse(b.result_json) : {};
+  // 期初開帳以確認匯入時的實際結果為準
+  const issues = [...rep.issues.filter((x) => !(b.mode === 'full' && x.source === 'opening')), ...(result.issues || [])];
+  return {
+    id: b.id, source_name: b.source_name, mode: b.mode, status: b.status, period_from: b.period_from, period_to: b.period_to,
+    committed_at: b.committed_at, issues, lines: rep.lines, truncated: rep.truncated,
+    result: { ...result, issues: undefined },
+  };
+}
+
 // ---------- 2. 建立批次 ----------
 export async function createBatch(db, ctx, org, body) {
   const mode = body.mode === 'accounts' ? 'accounts' : 'full';
@@ -150,16 +215,16 @@ export async function createBatch(db, ctx, org, body) {
       if (!codes.has(o?.code)) throw new HttpError(400, '期初餘額的科目不在科目清單裡');
       return { code: o.code, amount: int(o.amount, `${o.code} 期初`) };
     }).filter((o) => o.amount);
-    const sum = req.openings.reduce((t, o) => t + o.amount, 0);
-    if (sum !== 0) throw new HttpError(400, `原系統的上期結餘借貸不平衡（相差 ${Math.abs(sum).toLocaleString()} 元），請確認匯出的是全部科目`);
+    // 上期結餘不平衡時不擋下：確認匯入時不建立期初開帳傳票，並列在問題報告裡
     req.expected = (Array.isArray(body.expected) ? body.expected : []).filter((e) => codes.has(e?.code) && Number.isInteger(e.closing))
       .map((e) => ({ code: e.code, closing: e.closing }));
     req.line_count = Number(body.line_count);
-    if (!Number.isInteger(req.line_count) || req.line_count < 1 || req.line_count > MAX_LINES) throw new HttpError(400, `分錄筆數需在 1 到 ${MAX_LINES.toLocaleString()} 之間`);
+    if (!Number.isInteger(req.line_count) || req.line_count < 0 || req.line_count > MAX_LINES) throw new HttpError(400, `分錄筆數需在 1 到 ${MAX_LINES.toLocaleString()} 之間`);
     req.skipped_closing = Number(body.skipped_closing) || 0;
+    req.skipped_problem = Math.max(0, Number(body.skipped_problem) || 0); // 瀏覽器端檢查出有問題、沒有上傳的傳票張數
   }
-  const p = await planAccounts(db, org, accounts, { renameToFile: req.rename_to_file });
-  if (p.errors.length) throw new HttpError(400, '科目有問題，不能匯入：' + p.errors.slice(0, 3).join('；'));
+  // 科目有問題不擋下：確認匯入時只建立沒問題的科目，問題列在報告裡
+  const report = cleanReport(body.report);
 
   const id = uuid();
   // 之前沒完成的批次一律作廢，並清掉暫存的分錄
@@ -169,9 +234,9 @@ export async function createBatch(db, ctx, org, body) {
       db.prepare('DELETE FROM import_lines WHERE batch_id = ?').bind(s.id),
       db.prepare("UPDATE import_batches SET status = 'abandoned' WHERE id = ? AND status = 'staging'").bind(s.id),
     ]),
-    db.prepare(`INSERT INTO import_batches (id, org_id, mode, source_name, period_from, period_to, line_count, request_json, created_by)
-                VALUES (?,?,?,?,?,?,?,?,?)`)
-      .bind(id, org.id, mode, req.source_name, req.period_from ?? null, req.period_to ?? null, req.line_count ?? 0, JSON.stringify(req), ctx.user.id),
+    db.prepare(`INSERT INTO import_batches (id, org_id, mode, source_name, period_from, period_to, line_count, request_json, report_json, created_by)
+                VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .bind(id, org.id, mode, req.source_name, req.period_from ?? null, req.period_to ?? null, req.line_count ?? 0, JSON.stringify(req), report && JSON.stringify(report), ctx.user.id),
   ]);
   return { id, mode, max_chunk: MAX_CHUNK };
 }
@@ -232,10 +297,12 @@ export async function commit(db, ctx, org, batchId) {
   if (b.status !== 'staging') throw new HttpError(409, b.status === 'committed' ? '這次匯入已經完成了' : '這次匯入已經結束，請重新開始');
   const req = JSON.parse(b.request_json);
   const p = await planAccounts(db, org, req.accounts, { renameToFile: req.rename_to_file });
-  if (p.errors.length) throw new HttpError(400, '科目有問題，不能匯入：' + p.errors.slice(0, 3).join('；'));
   const at = now();
   const stmts = [];
-  const result = { mode: b.mode, accounts_created: 0, accounts_renamed: 0, vouchers: 0, lines: 0, skipped_duplicates: 0, opening_voucher: null };
+  const result = { mode: b.mode, accounts_created: 0, accounts_renamed: 0, accounts_failed: p.counts.failed, vouchers: 0, lines: 0, skipped_duplicates: 0,
+    skipped_problem: req.skipped_problem || 0, opening_voucher: null, issues: [] };
+  const itemBy = new Map(p.items.map((x) => [x.code, x]));
+  const why = (code) => { const it = itemBy.get(code); return it?.error ? `科目建立不了：${it.error}` : it?.post_error || '這個科目不能記帳'; };
 
   // 科目
   const newAccs = p.items.filter((x) => x.new).map((x) => x.new);
@@ -264,13 +331,37 @@ export async function commit(db, ctx, org, batchId) {
   if (b.mode === 'full') {
     const { n } = await db.prepare('SELECT COUNT(*) AS n FROM import_lines WHERE batch_id = ?').bind(b.id).first();
     if (n !== b.line_count) throw new HttpError(409, `分錄還沒有全部上傳（${n.toLocaleString()}／${b.line_count.toLocaleString()}），請重新匯入`);
-    const bad = await db.prepare(
-      `SELECT number FROM import_lines WHERE batch_id = ? GROUP BY number HAVING SUM(debit) <> SUM(credit) OR COUNT(*) < 2 OR SUM(debit) = 0 LIMIT 3`
-    ).bind(b.id).all();
-    if (bad.results.length) throw new HttpError(400, `傳票借貸不平衡：${bad.results.map((r) => r.number).join('、')}`);
-    const codes = (await db.prepare('SELECT DISTINCT account_code AS c FROM import_lines WHERE batch_id = ?').bind(b.id).all()).results.map((r) => r.c);
-    const notPostable = codes.filter((c) => !p.postableCodes.has(c));
-    if (notPostable.length) throw new HttpError(400, `這些科目不能記帳：${notPostable.slice(0, 5).join('、')}`);
+    // 有問題的傳票不擋下整批，只略過那幾張（瀏覽器端已先過濾，這裡是最後一道把關，例如預覽後科目又被別人改過）
+    const skip = new Map(); // 傳票號碼 → 原因
+    const bad = (await db.prepare(
+      `SELECT number, SUM(debit) AS d, SUM(credit) AS c, COUNT(*) AS n FROM import_lines WHERE batch_id = ?
+       GROUP BY number HAVING SUM(debit) <> SUM(credit) OR COUNT(*) < 2 OR SUM(debit) = 0`
+    ).bind(b.id).all()).results;
+    for (const r of bad) skip.set(r.number, { reason: `借貸不平衡（借 ${r.d.toLocaleString()}／貸 ${r.c.toLocaleString()}）`, debit: r.d, credit: r.c });
+    const badCodes = (await db.prepare(
+      `SELECT number, GROUP_CONCAT(DISTINCT account_code) AS codes, SUM(debit) AS d, SUM(credit) AS c FROM import_lines
+       WHERE batch_id = ?1 AND number IN (SELECT number FROM import_lines WHERE batch_id = ?1 AND account_code NOT IN (SELECT value FROM json_each(?2)))
+       GROUP BY number`
+    ).bind(b.id, JSON.stringify([...p.postableCodes])).all()).results;
+    if (badCodes.length) {
+      const offending = new Set((await db.prepare(
+        `SELECT DISTINCT account_code AS c FROM import_lines WHERE batch_id = ?1 AND account_code NOT IN (SELECT value FROM json_each(?2))`
+      ).bind(b.id, JSON.stringify([...p.postableCodes])).all()).results.map((r) => r.c));
+      for (const r of badCodes) {
+        const codes = r.codes.split(',').filter((c) => offending.has(c));
+        if (!skip.has(r.number)) skip.set(r.number, { reason: codes.map((c) => `科目 ${c}：${why(c)}`).join('；'), debit: r.d, credit: r.c });
+      }
+    }
+    if (skip.size) {
+      const nums = [...skip.keys()];
+      for (const [number, x] of skip) {
+        if (result.issues.length >= 500) break;
+        result.issues.push({ level: 'skip', category: '傳票未匯入', number, debit: x.debit, credit: x.credit, detail: x.reason,
+          hint: '請修正後重新匯入同一個檔案（已匯入的傳票會自動略過），或在新系統手動補登這張傳票' });
+      }
+      stmts.push(db.prepare('DELETE FROM import_lines WHERE batch_id = ?1 AND number IN (SELECT value FROM json_each(?2))').bind(b.id, JSON.stringify(nums)));
+      result.skipped_problem += skip.size;
+    }
 
     // 期初開帳：原系統上期結餘 − 新系統在期初前一天已有的餘額
     const openDate = addDays(req.period_from, -1);
@@ -283,14 +374,32 @@ export async function commit(db, ctx, org, batchId) {
     ).bind(org.id, req.period_from, startFy).all()).results.map((r) => [r.code, BS.has(r.category) ? r.all_b : r.fy_b]));
     const fileOpen = new Map(req.openings.map((o) => [o.code, o.amount]));
     const openRows = [];
+    const openSkipped = [];
     for (const it of p.items) {
-      if (it.summary || !p.postableCodes.has(it.code)) continue;
+      if (it.summary) continue;
       const diff = (fileOpen.get(it.code) || 0) - (have[it.code] || 0);
-      if (diff) openRows.push([it.code, diff]);
+      if (!diff) continue;
+      if (p.postableCodes.has(it.code)) openRows.push([it.code, diff]);
+      else openSkipped.push({ it, diff });
     }
+    for (const { it, diff } of openSkipped) {
+      result.issues.push({ level: 'skip', category: '期初餘額無法開帳', code: it.code, name: it.file_name,
+        debit: diff > 0 ? diff : 0, credit: diff < 0 ? -diff : 0, detail: why(it.code),
+        hint: '修正這個科目後，重新匯入同一個檔案，系統會自動補開帳' });
+    }
+    const fileSum = req.openings.reduce((t, o) => t + o.amount, 0);
     const diffSum = openRows.reduce((t, r) => t + r[1], 0);
-    if (diffSum !== 0) throw new HttpError(400, '期初餘額和新系統現有的資料對不起來，請確認是否已經手動輸入過開帳傳票');
-    if (openRows.length) {
+    if (diffSum !== 0) {
+      const parts = [];
+      if (fileSum !== 0) parts.push(`原系統的上期結餘本身借貸不平衡（相差 ${Math.abs(fileSum).toLocaleString()} 元），可能只匯出了部分科目`);
+      if (openSkipped.length) parts.push(`有 ${openSkipped.length} 個科目的期初餘額不能開帳（見本報告「期初餘額無法開帳」）`);
+      if (!parts.length) parts.push('新系統在期初以前已經有資料，和原系統的上期結餘對不起來，可能已經手動輸入過開帳傳票');
+      result.issues.push({ level: 'skip', category: '期初開帳傳票未建立', date: openDate,
+        debit: openRows.reduce((t, r) => t + (r[1] > 0 ? r[1] : 0), 0), credit: openRows.reduce((t, r) => t + (r[1] < 0 ? -r[1] : 0), 0),
+        detail: `可以開帳的科目借貸相差 ${Math.abs(diffSum).toLocaleString()} 元，借貸不平衡的傳票不能過帳，所以整張期初開帳傳票都沒有建立。原因：${parts.join('；')}`,
+        hint: '其他傳票已照常匯入。修正上述問題後，重新匯入同一個檔案，系統會自動補建期初開帳傳票（已匯入的傳票會略過，不會重複）' });
+      result.opening_skipped = true;
+    } else if (openRows.length) {
       const number = `匯入期初-${b.id.slice(0, 8)}`;
       const fy = fiscalYear(openDate, org.fiscal_year_start_month);
       const desc = `期初餘額（原系統 ${roc(req.period_from)} 的上期結餘）`;
@@ -301,8 +410,9 @@ export async function commit(db, ctx, org, batchId) {
     }
 
     const dup = await db.prepare(
-      'SELECT COUNT(DISTINCT number) AS n FROM import_lines WHERE batch_id = ?2 AND number IN (SELECT number FROM vouchers WHERE org_id = ?1)'
-    ).bind(org.id, b.id).first();
+      `SELECT COUNT(DISTINCT number) AS n FROM import_lines WHERE batch_id = ?2 AND number IN (SELECT number FROM vouchers WHERE org_id = ?1)
+       AND number NOT IN (SELECT value FROM json_each(?3))`
+    ).bind(org.id, b.id, JSON.stringify([...skip.keys()])).first();
     result.skipped_duplicates = dup.n;
 
     stmts.push(
@@ -362,7 +472,7 @@ export async function commit(db, ctx, org, batchId) {
   await db.batch([
     db.prepare('UPDATE import_batches SET result_json = ? WHERE id = ?').bind(JSON.stringify(result), b.id),
     auditStmt(db, ctx, { org_id: org.id, action: 'import', entity: 'import', entity_id: b.id,
-      after: { source_name: req.source_name, period_from: req.period_from, period_to: req.period_to, ...result, verify: result.verify && { checked: result.verify.checked, matched: result.verify.matched } } }),
+      after: { source_name: req.source_name, period_from: req.period_from, period_to: req.period_to, ...result, issues: result.issues.length, verify: result.verify && { checked: result.verify.checked, matched: result.verify.matched } } }),
   ]);
   return { id: b.id, ...result };
 }
@@ -397,12 +507,19 @@ async function verify(db, org, req) {
 export async function listBatches(db, org) {
   const rows = (await db.prepare(
     `SELECT b.id, b.mode, b.status, b.source_name, b.period_from, b.period_to, b.line_count, b.result_json, b.created_at, b.committed_at, b.rolled_back_at,
+            COALESCE(json_array_length(b.report_json, '$.issues'), 0) AS report_issues,
             u.email AS created_by_email, r.email AS rolled_back_by_email
      FROM import_batches b JOIN users u ON u.id = b.created_by LEFT JOIN users r ON r.id = b.rolled_back_by
      WHERE b.org_id = ? AND b.status IN ('committed','rolled_back') ORDER BY b.created_at DESC LIMIT 50`
   ).bind(org.id).all()).results;
   const latest = rows.filter((r) => r.status === 'committed' && r.mode === 'full').sort((a, b) => (a.committed_at < b.committed_at ? 1 : -1))[0];
-  return rows.map(({ result_json, ...r }) => ({ ...r, result: result_json ? JSON.parse(result_json) : null, can_rollback: r.id === latest?.id }));
+  return rows.map(({ result_json, report_issues, ...r }) => {
+    const result = result_json ? JSON.parse(result_json) : null;
+    const serverIssues = result?.issues?.length || 0;
+    if (result) delete result.issues;
+    // 報告裡的期初開帳問題以確認匯入時的結果為準，所以這裡的數字是概略值，只用來決定要不要顯示「問題報告」
+    return { ...r, result, issue_count: report_issues + serverIssues, can_rollback: r.id === latest?.id };
+  });
 }
 
 export async function rollback(db, ctx, org, batchId, body) {
