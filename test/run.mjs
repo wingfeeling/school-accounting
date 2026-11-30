@@ -466,6 +466,39 @@ console.log('部分匯入與問題報告');
   check('修正後重新匯入：已匯入的不再列入、52021 可以建立', !pl2.data.errors.length && cls2.importable.length === uses52021.filter((v) => !unbalNums.has(v.number)).length, [pl2.data.errors, cls2.importable.length]);
 }
 
+console.log('新系統還沒有科目表（建學校時沒有套用範本）');
+{
+  const buf = readFileSync(new URL('./fixtures/sample-old-gl.xlsx', import.meta.url));
+  const parsed = parseLedger(await readXlsx(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length)));
+  const fin = finalize(parsed);
+  const IMP = 'imp@mail.thvs.tp.edu.tw';
+  const impT = await token(IMP);
+  const o = await call('POST', '/api/orgs', sa, { name: '空白科目表學校', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: IMP, seed_template: false });
+  const oid = o.data.org.id; const IP = `/api/orgs/${oid}/imports`;
+  check('建學校時沒有套用範本，科目表是空的', o.data.seeded_accounts === 0 && (await call('GET', `/api/orgs/${oid}/accounts`, impT)).data.length === 0);
+  const accts = parsed.accounts.map((a) => ({ code: a.code, name: a.name, has_lines: a.line_count > 0 && !a.summary, summary: a.summary }));
+  const pl = await call('POST', `${IP}/plan`, impT, { accounts: accts, numbers: fin.vouchers.map((v) => v.number) });
+  check('沒有上層科目時，依預設科目表自動補建上層，所有科目都可以建立', pl.status === 200 && !pl.data.errors.length && !pl.data.post_errors.length && pl.data.counts.create === accts.length, [pl.data.errors, pl.data.counts]);
+  check('自動補建的上層包含最上層和中間層', ['1', '11', '1101', '1102', '2', '5', '5202'].every((c) => pl.data.auto_parents.some((x) => x.code === c)) && pl.data.counts.auto_parents === pl.data.auto_parents.length, pl.data.auto_parents);
+  check('原系統科目放在補建的上層底下', pl.data.items.find((x) => x.code === '1102101').parent_code === '1102' && pl.data.items.find((x) => x.code === '52021').parent_code === '5202');
+  check('預設範本沒有的類別（9 開頭）仍然列為建立不了', (await call('POST', `${IP}/plan`, impT, { accounts: [{ code: '9101', name: '不明' }] })).data.errors.length === 1);
+
+  // 只建立科目
+  const ao = await call('POST', IP, impT, { mode: 'accounts', source_name: 'sample.xlsx', accounts: accts });
+  const aoc = await call('POST', `${IP}/${ao.data.id}/commit`, impT, {});
+  check('只建立科目：原系統科目和補建的上層都建立了', aoc.status === 200 && aoc.data.accounts_created === accts.length + pl.data.auto_parents.length && !aoc.data.accounts_failed, aoc.data);
+  const AC = Object.fromEntries((await call('GET', `/api/orgs/${oid}/accounts`, impT)).data.map((a) => [a.code, a]));
+  check('補建的上層是統制科目、層級正確', AC['1'].is_postable === 0 && AC['1'].level === 1 && AC['11'].level === 2 && AC['1102'].is_postable === 0 && AC['1102101'].is_postable === 1 && AC['1102101'].parent_id === AC['1102'].id, [AC['1'], AC['1102']]);
+
+  // 接著匯入傳票
+  const b = await call('POST', IP, impT, { mode: 'full', source_name: 'sample.xlsx', accounts: accts, period_from: parsed.period.from, period_to: parsed.period.to,
+    openings: parsed.accounts.map((a) => ({ code: a.code, amount: a.opening })), expected: fin.expected, line_count: fin.lineCount, skipped_closing: fin.skipped });
+  let seq = 0;
+  for (const v of fin.vouchers) { await call('POST', `${IP}/${b.data.id}/lines`, impT, { start_seq: seq, vouchers: [{ number: v.number, date: v.date, voucher_type: v.voucher_type, description: v.description, lines: v.lines }] }); seq += v.lines.length; }
+  const c = await call('POST', `${IP}/${b.data.id}/commit`, impT, {});
+  check('空白科目表的學校也能完整匯入，餘額全部一致', c.status === 200 && c.data.vouchers === fin.vouchers.length + 1 && !c.data.skipped_problem && c.data.verify.matched === c.data.verify.checked && c.data.verify.checked > 0, c.data);
+}
+
 await dispose();
 console.log(`\n通過 ${pass} 項，失敗 ${fail} 項`);
 process.exit(fail ? 1 : 0);

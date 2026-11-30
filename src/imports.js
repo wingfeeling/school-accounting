@@ -14,6 +14,9 @@
 
 import { HttpError, now, uuid, str, auditStmt } from './util.js';
 import { fiscalYear } from './vouchers.js';
+import { buildTemplate } from './coa-private-school.js';
+
+const TEMPLATE = new Map(buildTemplate().map((a) => [a.code, a]));
 
 export const MAX_CHUNK = 2000;
 const MAX_LINES = 200_000;
@@ -58,6 +61,9 @@ function parseAccounts(raw) {
 // 有問題的科目不會擋下整批匯入：
 //   error      ：這個科目建立不了（例如找不到上層），只略過這個科目（和它底下的子科目）
 //   post_error ：科目在，但不能直接記帳（例如是統制科目、已停用），用到它的傳票會略過
+//
+// 新系統完全找不到上層科目時（例如建學校時沒有套用預設科目表），依「私立學校預設科目表」自動補建需要的上層科目
+//   （例如 1102101 → 補建 1 資產、11 流動資產、1102 銀行存款），再把原系統的科目放在底下
 export async function planAccounts(db, org, fileAccounts, { renameToFile = true } = {}) {
   const existing = (await db.prepare(
     'SELECT id, code, name, category, normal_balance, parent_id, level, is_postable, is_active FROM accounts WHERE org_id = ?'
@@ -70,6 +76,31 @@ export async function planAccounts(db, org, fileAccounts, { renameToFile = true 
   const items = new Map();
   const toControl = new Map(); // 會被改成統制科目的既有科目
   const failed = new Map(); // 建立不了的科目代碼 → 名稱
+  const autoParents = []; // 依預設科目表自動補建的上層科目
+  // 依預設科目表補建 code 的上層科目鏈，回傳最近的上層（補不了就回傳 null）。
+  // 只有在新系統原本完全找不到上層時才會呼叫，所以鏈上的科目不是這次剛補建的、就是這次要新增的（都是啟用中）
+  const addTemplateParents = (code) => {
+    const chain = [];
+    for (let len = 1; len < code.length; len++) {
+      const t = TEMPLATE.get(code.slice(0, len));
+      if (t) chain.push(t);
+    }
+    let parent = null;
+    for (const t of chain) {
+      const ex = byCode.get(t.code);
+      if (ex) { parent = ex; continue; }
+      const acc = {
+        id: uuid(), code: t.code, name: t.name, category: t.category, normal_balance: t.normal_balance,
+        parent_id: parent ? parent.id : null, level: parent ? parent.level + 1 : 1, is_postable: t.is_postable, is_active: 1, existing: false,
+        auto: true, description: '匯入時依私立學校預設科目表自動補建的上層科目',
+      };
+      if (parent && !parent.existing && parent.is_postable) parent.is_postable = 0;
+      byCode.set(t.code, acc);
+      autoParents.push(acc);
+      parent = acc;
+    }
+    return parent;
+  };
 
   for (const fa of sorted) {
     const it = { code: fa.code, file_name: fa.name, has_lines: fa.has_lines, summary: fa.summary, error: null, post_error: null };
@@ -89,7 +120,9 @@ export async function planAccounts(db, org, fileAccounts, { renameToFile = true 
       if (failed.has(c)) blocked = c; else parent = byCode.get(c) || null;
     }
     if (blocked) { fail(`上層科目 ${blocked} ${failed.get(blocked)} 建立不了，所以這個科目也不能建立`); continue; }
-    if (!parent) { fail(`找不到上層科目（新系統沒有代碼開頭為 ${fa.code[0]} 的科目）`); continue; }
+    // 沒有上層、或最近的上層是剛剛自動補建的（例如只補了 1 資產），依預設科目表補到最接近的那一層（例如 1101 現金）
+    if (!parent || parent.auto) parent = addTemplateParents(fa.code) || parent;
+    if (!parent) { fail(`找不到上層科目（新系統沒有代碼開頭為 ${fa.code[0]} 的科目，預設科目表也沒有這一類）`); continue; }
     it.parent_code = parent.code; it.parent_name = parent.name;
     it.category = parent.category;
     if (!parent.is_active) { fail(`上層科目 ${parent.code} ${parent.name} 已停用`); continue; }
@@ -123,6 +156,9 @@ export async function planAccounts(db, org, fileAccounts, { renameToFile = true 
   return {
     items: list,
     to_control: [...toControl.values()],
+    // 依預設科目表自動補建的上層科目（只有實際用得到的才會建立）
+    auto_parents: autoParents.map((a) => ({ code: a.code, name: a.name })).sort((a, b) => (a.code < b.code ? -1 : 1)),
+    autoParents,
     // 建立不了的科目
     errors: list.filter((x) => x.error).map((x) => `${x.code} ${x.file_name}：${x.error}`),
     // 有分錄、但不能直接記帳的科目
@@ -132,6 +168,7 @@ export async function planAccounts(db, org, fileAccounts, { renameToFile = true 
       exists: list.filter((x) => x.action === 'exists').length,
       rename: list.filter((x) => x.action === 'rename').length,
       failed: list.filter((x) => x.error).length,
+      auto_parents: autoParents.length,
     },
     postableCodes: new Set([...byCode.values()].filter(canPost).map((a) => a.code)),
   };
@@ -149,7 +186,7 @@ export async function plan(db, org, body) {
     duplicates.push(...rows.map((r) => r.n));
   }
   const { n: posted } = await db.prepare("SELECT COUNT(*) AS n FROM vouchers WHERE org_id = ? AND status IN ('posted','reversed')").bind(org.id).first();
-  const { postableCodes, ...rest } = p;
+  const { postableCodes, autoParents, ...rest } = p;
   return { ...rest, duplicates, existing_posted_vouchers: posted };
 }
 
@@ -305,7 +342,7 @@ export async function commit(db, ctx, org, batchId) {
   const why = (code) => { const it = itemBy.get(code); return it?.error ? `科目建立不了：${it.error}` : it?.post_error || '這個科目不能記帳'; };
 
   // 科目
-  const newAccs = p.items.filter((x) => x.new).map((x) => x.new);
+  const newAccs = [...p.autoParents, ...p.items.filter((x) => x.new).map((x) => x.new)];
   const renames = p.items.filter((x) => x.action === 'rename').map((x) => ({ id: x.id, name: x.file_name }));
   if (p.to_control.length) {
     stmts.push(db.prepare(`UPDATE accounts SET is_postable = 0, updated_at = ?2 WHERE org_id = ?1 AND code IN (SELECT value FROM json_each(?3))`)
@@ -315,7 +352,7 @@ export async function commit(db, ctx, org, batchId) {
     stmts.push(db.prepare(
       `INSERT INTO accounts (id, org_id, code, name, category, normal_balance, parent_id, level, is_postable, import_batch_id, description)
        SELECT json_extract(value,'$.id'), ?1, json_extract(value,'$.code'), json_extract(value,'$.name'), json_extract(value,'$.category'),
-              json_extract(value,'$.normal_balance'), json_extract(value,'$.parent_id'), json_extract(value,'$.level'), json_extract(value,'$.is_postable'), ?2, '由原系統匯入'
+              json_extract(value,'$.normal_balance'), json_extract(value,'$.parent_id'), json_extract(value,'$.level'), json_extract(value,'$.is_postable'), ?2, COALESCE(json_extract(value,'$.description'), '由原系統匯入')
        FROM json_each(?3) ORDER BY json_extract(value,'$.level')`
     ).bind(org.id, b.id, JSON.stringify(newAccs)));
   }

@@ -80,10 +80,10 @@ function dialog(title, fields, onSubmit, okText = '儲存') {
       if (el.tagName === 'DIV') continue;
       vals[k] = el.type === 'checkbox' ? el.checked : el.value.trim();
     }
-    $('dlg-ok').disabled = true;
+    $('dlg-ok').disabled = true; $('dlg-ok').classList.add('busy');
     try { await onSubmit(vals); dlg.close(); }
     catch (err) { $('dlg-error').textContent = err.message; $('dlg-error').hidden = false; }
-    finally { $('dlg-ok').disabled = false; }
+    finally { $('dlg-ok').disabled = false; $('dlg-ok').classList.remove('busy'); }
   };
   dlg.showModal();
 }
@@ -612,13 +612,13 @@ async function viewImport() {
           h('td', { class: 'num' }, b.mode === 'full' ? money(r.vouchers) : `${r.accounts_created || 0} 個科目`),
           h('td', {}, r.verify ? (r.verify.matched === r.verify.checked ? h('span', { class: 'okc' }, `✓ ${r.verify.checked} 個科目一致`) : h('span', { class: 'bad' }, `${r.verify.checked - r.verify.matched} 個科目不一致`)) : ''),
           h('td', { class: 'nowrap' }, b.issue_count ? h('button', { class: 'link', title: '匯出這次匯入的問題報告（Excel）', onclick: async (e) => {
-            e.target.disabled = true;
+            e.target.disabled = true; e.target.classList.add('busy');
             try {
               const rep = await api('GET', `/api/orgs/${state.orgId}/imports/${b.id}/report`);
               const { sortIssues } = await import('./gl-import.js');
               await downloadReport({ issues: sortIssues(rep.issues), lines: rep.lines, truncated: rep.truncated },
                 { source: rep.source_name, period: rep.period_from ? { from: rep.period_from, to: rep.period_to } : null, status: `${b.status === 'rolled_back' ? '已復原' : '已匯入'}（${fmtTime(rep.committed_at)}）` });
-            } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; }
+            } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; e.target.classList.remove('busy'); }
           } }, `⤓ ${r.skipped_problem ? `${money(r.skipped_problem)} 張未匯入` : '問題報告'}`) : h('span', { class: 'muted' }, '—')),
           h('td', {}, h('span', { class: 'pill ' + STATUS[b.status][1] }, STATUS[b.status][0]), b.rolled_back_at ? h('div', { class: 'muted small' }, fmtTime(b.rolled_back_at)) : null),
           h('td', { class: 'actions' }, b.can_rollback ? h('button', { class: 'link', onclick: () => dialog('復原這次匯入', [
@@ -666,8 +666,8 @@ function issueTable(issues) {
 function reportCard(issues, onExport, intro) {
   const skip = issues.filter((x) => x.level === 'skip').length, warn = issues.length - skip;
   const btn = h('button', { class: 'btn', onclick: async () => {
-    btn.disabled = true;
-    try { await onExport(); } catch (err) { toast(err.message || '匯出失敗', true); } finally { btn.disabled = false; }
+    btn.disabled = true; btn.classList.add('busy');
+    try { await onExport(); } catch (err) { toast(err.message || '匯出失敗', true); } finally { btn.disabled = false; btn.classList.remove('busy'); }
   } }, '⤓ 匯出問題報告（Excel）');
   return [
     h('div', { class: 'page-head report-head' }, h('h3', { class: 'sub' }, `問題報告（未匯入 ${money(skip)} 筆${warn ? `、請核對 ${money(warn)} 筆` : ''}）`), btn),
@@ -701,9 +701,9 @@ async function importPreview(st) {
     [cls.openingOk ? 'ok' : 'warn', '上期結餘借貸平衡', cls.openingOk ? `借貸各 ${money(p.opening.debit)} 元`
       : `可以開帳的科目借方、貸方對不起來，這次不會建立期初開帳傳票（其他傳票照常匯入）。${fin.openingBalanced ? '' : `原系統借方 ${money(p.opening.debit)}、貸方 ${money(p.opening.credit)}，相差 ${money(Math.abs(p.opening.debit - p.opening.credit))} 元，檔案可能只有部分科目。`}`],
     [badVouchers ? 'warn' : 'ok', '每張傳票借貸平衡', badVouchers ? `有 ${money(badVouchers)} 張傳票借貸不平衡，不會匯入。通常是因為檔案只匯出了部分科目，同一張傳票的另一邊在別的科目裡` : `${money(fin.vouchers.length)} 張傳票全部平衡`],
-    [accProblems ? 'warn' : 'ok', '科目對照', accProblems
+    [accProblems ? 'warn' : 'ok', '科目對照', (accProblems
       ? `${pl.errors.length ? `${pl.errors.length} 個科目建立不了` : ''}${pl.errors.length && pl.post_errors.length ? '、' : ''}${pl.post_errors.length ? `${pl.post_errors.length} 個科目不能直接記帳` : ''}，用到這些科目的傳票不會匯入；其他 ${pl.counts.create} 個科目會新增、${pl.counts.exists + pl.counts.rename} 個沿用`
-      : `新增 ${pl.counts.create} 個、沿用 ${pl.counts.exists + pl.counts.rename} 個科目`],
+      : `新增 ${pl.counts.create} 個、沿用 ${pl.counts.exists + pl.counts.rename} 個科目`) + (pl.auto_parents?.length ? `\n新系統沒有這些科目的上層，會依私立學校預設科目表自動補建 ${pl.auto_parents.length} 個上層科目（統制科目），匯入後可到「會計科目」修改名稱` : '')],
   ];
   const canFull = !fatal && (cls.importLines > 0 || p.accounts.some((a) => a.opening));
   const canAccounts = !fatal && pl.counts.create + pl.counts.rename > 0;
@@ -719,7 +719,8 @@ async function importPreview(st) {
     const c2 = classify(p, f2, pl, pl.duplicates);
     const vouchers = c2.importable;
     const skipNote = c2.skipped.length ? `有 ${money(c2.skipped.length)} 張傳票有問題，不會匯入，會整理在問題報告裡（可匯出 Excel）。` : '';
-    const accNote = pl.counts.failed ? `${pl.counts.failed} 個科目建立不了，會列在問題報告裡。` : '';
+    const autoNote = pl.auto_parents?.length ? `另外會自動補建 ${pl.auto_parents.length} 個上層科目（依私立學校預設科目表）。` : '';
+    const accNote = autoNote + (pl.counts.failed ? `${pl.counts.failed} 個科目建立不了，會列在問題報告裡。` : '');
     const summary = mode === 'full'
       ? `會建立 ${pl.counts.create} 個科目，並匯入 ${money(vouchers.length)} 張傳票（${money(c2.importLines)} 筆分錄），匯入後直接是「已過帳」。${dup.size ? `另有 ${money(dup.size)} 張之前已匯入過，會略過。` : ''}${skipNote}${accNote}${c2.openingOk ? '' : '期初開帳傳票這次不會建立。'}`
       : `會建立 ${pl.counts.create} 個科目${pl.counts.rename ? `、修改 ${pl.counts.rename} 個科目名稱` : ''}，不匯入任何傳票。${accNote}`;
@@ -803,6 +804,7 @@ async function importPreview(st) {
       typeRows.length ? h('div', { class: 'field' }, h('span', {}, '傳票種類對照'), typeRows, h('small', { class: 'muted' }, '原系統的「種類」代碼要對應到新系統的哪一種傳票。只影響傳票上顯示的種類，不影響金額')) : null),
 
     h('h3', { class: 'sub' }, '科目對照'),
+    pl.auto_parents?.length ? h('p', { class: 'notice' }, `新系統還沒有這些科目的上層科目，匯入時會依私立學校預設科目表自動補建：${pl.auto_parents.map((x) => `${x.code} ${x.name}`).join('、')}。這些是統制科目（不能直接記帳），名稱之後可以到「會計科目」修改。`) : null,
     pl.to_control.length ? h('p', { class: 'muted small' }, `這些新系統科目底下會加上原系統的明細科目，改為統制科目：${pl.to_control.map((x) => `${x.code} ${x.name}`).join('、')}`) : null,
     h('div', { class: 'table-wrap' }, h('table', { class: 'grid report-table' },
       h('thead', {}, h('tr', {}, ['代碼', '原系統名稱', '新系統', '放在', h('span', { class: 'num' }, '上期結餘'), h('span', { class: 'num' }, '借方'), h('span', { class: 'num' }, '貸方'), h('span', { class: 'num' }, '期末（結轉前）')].map((t) => h('th', {}, t)))),
@@ -822,7 +824,7 @@ async function importPreview(st) {
       })))),
     h('div', { class: 'v-actions sticky-actions' },
       h('button', { class: 'btn ghost', onclick: () => { state.imp = null; render(); } }, '取消'),
-      h('button', { class: 'btn', disabled: !canAccounts, onclick: () => run('accounts'), title: '先把科目表建好，傳票之後再匯入（有問題的科目會略過）' }, accIssues.some((x) => x.category === '科目建立不了') ? '只建立可以建立的科目' : '只建立科目'),
+      h('button', { class: 'btn', disabled: !canAccounts, onclick: () => run('accounts'), title: canAccounts ? '先把科目表建好，傳票之後再匯入（有問題的科目會略過）' : (pl.counts.failed ? '沒有可以建立的科目，原因請看問題報告' : '檔案裡的科目新系統都已經有了，不需要再建立') }, accIssues.some((x) => x.category === '科目建立不了') ? '只建立可以建立的科目' : '只建立科目'),
       h('button', { class: 'btn primary', disabled: !canFull, onclick: () => run('full'), title: canFull ? '' : '檔案裡沒有可以匯入的傳票' }, cls.skipCount ? '匯入可以匯入的部分' : '匯入科目和傳票')));
 }
 
