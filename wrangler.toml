@@ -20,5 +20,5 @@ FIREBASE_API_KEY = "AIzaSyDOmMqZ-YpK4boPPcph6w2sjyjROBgiADw"
 FIREBASE_AUTH_DOMAIN = "thvs-accounting.firebaseapp.com"
 LOGIN_HINT_DOMAIN = ""
 # 平台管理員（可新增學校）。多人用逗號分隔。
-SUPER_ADMIN_EMAILS = "wingfeeling@gmail.com"
+SUPER_ADMIN_EMAILS = "wingfeeling@gmail.com,ynb9253@gmail.com"
 # 重新部署 2026-11-30
