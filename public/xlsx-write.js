@@ -2,7 +2,8 @@
 // .xlsx 是一個 zip 壓縮檔，裡面是幾個 XML。這裡用「不壓縮」的方式打包（Excel 完全支援），
 // 程式簡單、瀏覽器與 Node 都能執行（測試會直接拿這支檔案產生檔案再讀回來）。
 //
-// 用法：writeXlsx([{ name: '工作表名稱', columns: [{ header: '欄名', width: 12, type: 'money' | 'text' | 'wrap' }], rows: [[...], ...] }])
+// 用法：writeXlsx([{ name: '工作表名稱', columns: [{ header: '欄名', width: 12, type: 'money' | 'text' | 'wrap' | 'code' }], rows: [[...], ...], validations: [...] }])
+//   type 'code'／'textfmt'：整欄設成「文字」格式，之後在 Excel 裡輸入的代碼不會被變成數字
 // 回傳 Uint8Array。
 
 const te = new TextEncoder();
@@ -65,8 +66,9 @@ function colName(i) {
   return s;
 }
 
-// 樣式編號：0 一般、1 標題列、2 自動換行、3 金額（千分位）、4 標題（大字）
-const STYLE = { text: 0, header: 1, wrap: 2, money: 3, title: 4 };
+// 樣式編號：0 一般、1 標題列、2 自動換行、3 金額（千分位）、4 標題（大字）、5 文字格式（代碼不會被 Excel 變成數字或科學記號）
+const STYLE = { text: 0, header: 1, wrap: 2, money: 3, title: 4, code: 5, textfmt: 5 };
+const COL_STYLE = new Set(['code', 'textfmt']);
 const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0"/></numFmts>
@@ -74,12 +76,13 @@ const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8EEF7"/><bgColor indexed="64"/></patternFill></fill></fills>
 <borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left/><right/><top/><bottom style="thin"><color rgb="FF8899AA"/></bottom><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="5">
+<cellXfs count="6">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top"/></xf>
 <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
 <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf>
 <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
@@ -104,10 +107,16 @@ function sheetXml(sh) {
   });
   const last = colName(Math.max(cols.length, 1) - 1);
   const pane = cols.length ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${headerRow}" topLeftCell="A${headerRow + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` : '';
-  const colXml = cols.length ? `<cols>${cols.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.width || 12}" customWidth="1"/>`).join('')}</cols>` : '';
+  const colXml = cols.length ? `<cols>${cols.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.width || 12}" customWidth="1"${COL_STYLE.has(c.type) ? ` style="${STYLE[c.type]}"` : ''}/>`).join('')}</cols>` : '';
   const filter = cols.length && sh.rows.length ? `<autoFilter ref="A${headerRow}:${last}${headerRow + sh.rows.length}"/>` : '';
+  // 下拉選單：validations: [{ col: 欄位索引（0 起算）, list: ['是', '否'], rows: 幾列 }]
+  const dv = (sh.validations || []).map((v) => {
+    const c = colName(v.col);
+    return `<dataValidation type="list" allowBlank="1" showErrorMessage="1" errorTitle="輸入錯誤" error="${esc(`只能填：${v.list.join('、')}`)}" sqref="${c}${headerRow + 1}:${c}${headerRow + (v.rows || 1000)}"><formula1>"${esc(v.list.join(','))}"</formula1></dataValidation>`;
+  });
+  const dvXml = dv.length ? `<dataValidations count="${dv.length}">${dv.join('')}</dataValidations>` : '';
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${pane}${colXml}<sheetData>${out.join('')}</sheetData>${filter}</worksheet>`;
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${pane}${colXml}<sheetData>${out.join('')}</sheetData>${filter}${dvXml}</worksheet>`;
 }
 
 export function writeXlsx(sheets) {

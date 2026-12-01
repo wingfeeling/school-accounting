@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { readXlsx } from '../public/xlsx.js';
 import { parseLedger, finalize, classify, reportSheets } from '../public/gl-import.js';
 import { writeXlsx } from '../public/xlsx-write.js';
+import { templateSheets, parseCoaSheets, coaReportSheets, TEMPLATE_COLUMNS } from '../public/coa-import.js';
 
 const PROJECT = 'test-project';
 const { privateKey, publicKey } = await crypto.subtle.generateKey(
@@ -497,6 +498,115 @@ console.log('新系統還沒有科目表（建學校時沒有套用範本）');
   for (const v of fin.vouchers) { await call('POST', `${IP}/${b.data.id}/lines`, impT, { start_seq: seq, vouchers: [{ number: v.number, date: v.date, voucher_type: v.voucher_type, description: v.description, lines: v.lines }] }); seq += v.lines.length; }
   const c = await call('POST', `${IP}/${b.data.id}/commit`, impT, {});
   check('空白科目表的學校也能完整匯入，餘額全部一致', c.status === 200 && c.data.vouchers === fin.vouchers.length + 1 && !c.data.skipped_problem && c.data.verify.matched === c.data.verify.checked && c.data.verify.checked > 0, c.data);
+}
+
+console.log('用 Excel 匯入會計科目');
+{
+  const ab = (u8) => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  const IMP = 'coa@mail.thvs.tp.edu.tw';
+  const impT = await token(IMP);
+  const o = await call('POST', '/api/orgs', sa, { name: '科目匯入測試學校', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: IMP });
+  const oid = o.data.org.id; const CP = `/api/orgs/${oid}/imports/coa`;
+  let A = Object.fromEntries((await call('GET', `/api/orgs/${oid}/accounts`, impT)).data.map((a) => [a.code, a]));
+
+  // 範本
+  const tpl = writeXlsx(templateSheets(Object.values(A), { school: '科目匯入測試學校' }));
+  const tsheets = await readXlsx(ab(tpl));
+  check('範本有三個工作表：匯入科目、填寫說明、目前的科目表', tsheets.map((x) => x.name).join() === '匯入科目,填寫說明,目前的科目表（參考）', tsheets.map((x) => x.name));
+  check('範本的欄位名稱正確', tsheets[0].rows[0].join() === TEMPLATE_COLUMNS.map((c) => c.header).join(), tsheets[0].rows[0]);
+  check('範本附上目前的科目表可以對照', tsheets[2].rows.length === Object.keys(A).length + 1);
+  const tplXml = new TextDecoder().decode(tpl);
+  check('範本的「明細科目」「正常餘額」有下拉選單、代碼欄是文字格式', /<dataValidation type="list"[^>]*sqref="D2:D3001"><formula1>"是,否"/.test(tplXml) && /<col min="1" max="1" width="18" customWidth="1" style="5"\/>/.test(tplXml));
+  const emptyParse = parseCoaSheets(tsheets);
+  check('空白範本：說明沒有要匯入的科目（參考用的科目表不會被匯入）', !emptyParse.rows.length && /匯入科目/.test(emptyParse.problems[0]), emptyParse);
+
+  // 準備：停用 1108 存貨；1104 應收票據已經有傳票使用
+  await call('PATCH', `/api/orgs/${oid}/accounts/${A['1108'].id}`, impT, { is_active: false });
+  const uid = (await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(IMP).first()).id;
+  await env.DB.prepare("INSERT INTO vouchers (id, org_id, voucher_type, voucher_date, fiscal_year, description, created_by) VALUES ('coa-v1', ?, 'transfer', '2025-09-01', 114, '草稿', ?)").bind(oid, uid).run();
+  await env.DB.prepare("INSERT INTO voucher_lines (id, voucher_id, org_id, line_no, account_id, debit) VALUES ('coa-l1', 'coa-v1', ?, 1, ?, 100)").bind(oid, A['1104'].id).run();
+
+  const data = [
+    ['1102101', '銀行存款－臺灣銀行', '', '', '', '活期存款'],             // 2 自動找上層 1102
+    [1102102, '銀行存款－土地銀行', 1102, '是', '借', ''],                  // 3 代碼是數字
+    ['1101', '現金', '', '', '', ''],                                      // 4 已存在（同名）
+    ['1102', '銀行存款（新名稱）', '', '', '', ''],                         // 5 已存在（不同名）
+    ['110210101', '臺灣銀行－薪資帳戶', '', '', '', ''],                    // 6 上層是同一檔案裡的 1102101
+    ['1102101', '重複的列', '', '', '', ''],                               // 7 檔案裡重複
+    ['11O3', '代碼打錯', '', '', '', ''],                                  // 8 代碼格式錯誤
+    ['5999', '', '', '', '', ''],                                          // 9 沒有名稱
+    ['599901', '雜項－測試', '', '', '', ''],                              // 10 上層 5999 建立不了
+    ['4199', '上層填錯', '5', '', '', ''],                                 // 11 上層代碼不是開頭
+    ['9101', '不明類別', '', '', '', ''],                                  // 12 9 開頭
+    ['110501', '明細欄亂填', '', '可能', '', ''],                           // 13 明細欄格式錯誤
+    ['2199', '其他負債－測試', '', '否', '', ''],                           // 14 統制科目
+    ['219901', '其他負債－子科目', '', '', '', ''],                         // 15
+    ['110801', '存貨－文具', '', '', '', ''],                              // 16 上層已停用
+    ['110401', '應收票據－甲', '', '', '', ''],                            // 17 上層已有傳票
+    ['110301', '短期投資－定存', '', '', '貸', ''],                         // 18 上層 1103 改統制、正常餘額貸
+    [1.2e21, '代碼被科學記號', '', '', '', ''],                             // 19
+    ['', '', '', '', '', ''],                                              // 20 空白列略過
+    ['11021019', '台灣企銀', '1102101', '', '', ''],                         // 21 明確指定上層（同檔案）
+  ];
+  const filled = writeXlsx([{ name: '匯入科目', columns: TEMPLATE_COLUMNS.map(({ header }) => ({ header })), rows: data }, templateSheets(Object.values(A))[2]]);
+  const parsed = parseCoaSheets(await readXlsx(ab(filled)));
+  check('讀取填好的範本：空白列略過、列號正確、數字代碼轉成文字', parsed.sheet === '匯入科目' && parsed.rows.length === data.length - 1 && parsed.rows[1].code === '1102102' && parsed.rows[1].parent_code === '1102' && parsed.rows.at(-1).row === 21, parsed.rows.slice(0, 2));
+
+  check('會計不能匯入科目', (await call('POST', `${CP}/plan`, accT, { rows: parsed.rows })).status === 403);
+  const pl = await call('POST', `${CP}/plan`, impT, { rows: parsed.rows });
+  const byRow = Object.fromEntries(pl.data.rows.map((r) => [r.row, r]));
+  const cat = (row) => pl.data.issues.find((x) => x.row === row)?.category;
+  check('預覽：可以建立的、已存在的、有問題的分開計算', pl.status === 200 && pl.data.counts.create === 7 && pl.data.counts.exists === 2 && pl.data.counts.failed === 10 && pl.data.counts.total === 19, pl.data.counts);
+  check('已經有的科目略過，並列入報告', byRow[4].status === 'exists' && byRow[5].status === 'exists' && cat(4) === '科目已存在' && /銀行存款/.test(pl.data.issues.find((x) => x.row === 5).detail), [byRow[4], byRow[5]]);
+  check('上層空白時自動找代碼開頭最長的科目', byRow[2].parent_code === '1102' && byRow[6].parent_code === '1102101' && byRow[21].parent_code === '1102101');
+  check('有子科目的科目建立成統制科目', byRow[2].postable === 0 && byRow[6].postable === 1 && byRow[14].postable === 0);
+  check('各種問題都列出正確的類別',
+    cat(7) === '檔案裡重複' && cat(8) === '科目代碼格式錯誤' && cat(9) === '資料不完整' && cat(10) === '上層科目建立不了' && cat(11) === '上層科目不正確'
+    && cat(12) === '找不到上層科目' && cat(13) === '資料格式錯誤' && cat(16) === '上層科目已停用' && cat(17) === '上層科目已有傳票' && cat(19) === '科目代碼格式錯誤',
+    pl.data.issues.map((x) => [x.row, x.category]));
+  check('科學記號的代碼有說明原因', /科學記號/.test(pl.data.issues.find((x) => x.row === 19).detail));
+  check('每一筆問題都有說明和處理建議', pl.data.issues.every((x) => x.detail && x.hint));
+  check('既有明細科目 1102、1103 會改成統制科目（列為請留意）', ['1102', '1103'].every((c) => pl.data.to_control.some((x) => x.code === c)) && pl.data.issues.some((x) => x.level === 'warn' && x.code === '1103'));
+
+  const cm = await call('POST', `${CP}/commit`, impT, { rows: parsed.rows, source_name: '科目.xlsx' });
+  check('匯入：只建立可以建立的科目', cm.status === 201 && cm.data.to_control === 2 && cm.data.auto_parents === 0 && cm.data.accounts_created === 7 && cm.data.skipped_exists === 2 && cm.data.accounts_failed === 10, cm.data);
+  A = Object.fromEntries((await call('GET', `/api/orgs/${oid}/accounts`, impT)).data.map((a) => [a.code, a]));
+  check('科目放在正確的上層底下，層級正確', A['1102101'].parent_id === A['1102'].id && A['110210101'].parent_id === A['1102101'].id && A['110210101'].level === A['1102'].level + 2 && A['219901'].parent_id === A['2199'].id);
+  check('明細／統制、正常餘額、說明都照檔案', A['1102101'].is_postable === 0 && A['110210101'].is_postable === 1 && A['2199'].is_postable === 0 && A['110301'].normal_balance === 'credit' && A['1102102'].normal_balance === 'debit' && A['1102101'].description === '活期存款');
+  check('已存在的科目沒有被修改，有問題的沒有建立', A['1102'].name === '銀行存款' && !A['599901'] && !A['9101'] && !A['110801'] && !A['110401'] && A['1103'].is_postable === 0 && A['1104'].is_postable === 1);
+  const aud = (await env.DB.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE org_id = ? AND entity = 'account' AND action = 'create'").bind(oid).first()).n;
+  check('每個新科目都有稽核紀錄', aud === 7, aud);
+
+  const hist = await call('GET', `/api/orgs/${oid}/imports`, impT);
+  check('匯入紀錄看得到這次科目匯入和報告', hist.data[0].source_kind === 'coa' && hist.data[0].mode === 'accounts' && hist.data[0].issue_count === pl.data.issues.length && !hist.data[0].can_rollback, hist.data[0]);
+  const rep = await call('GET', `/api/orgs/${oid}/imports/${cm.data.id}/report`, impT);
+  check('之後可以再取得報告（含逐列結果）', rep.status === 200 && rep.data.source_kind === 'coa' && rep.data.issues.length === pl.data.issues.length && rep.data.rows.length === 19, rep.data);
+  const xb = writeXlsx(coaReportSheets(rep.data, { school: '科目匯入測試學校', source: '科目.xlsx', status: '已匯入' }));
+  const xs = await readXlsx(ab(xb));
+  const list = xs.find((x) => x.name === '問題清單');
+  check('報告匯出成 Excel：摘要、問題清單、逐列結果', xs.map((x) => x.name).join() === '摘要,問題清單,逐列結果', xs.map((x) => x.name));
+  check('Excel 問題清單有 Excel 列號和備註（處理建議）', list.rows[0][3] === 'Excel 列號' && list.rows[0].at(-1) === '備註（處理建議）' && list.rows.length === rep.data.issues.length + 1 && list.rows.some((r) => r[2] === '科目已存在' && r[1] === '略過（已有這個科目）'), list.rows[0]);
+  check('Excel 逐列結果每一列都有處理結果', xs[2].rows.length === 20 && xs[2].rows.slice(1).every((r) => r[3]), xs[2].rows.slice(0, 3));
+
+  // 修正後重新匯入同一個檔案：已建立的略過，不會重複
+  const pl2 = await call('POST', `${CP}/plan`, impT, { rows: parsed.rows });
+  check('重新匯入同一個檔案：剛建立的都變成「已存在」', pl2.data.counts.create === 0 && pl2.data.counts.exists === 9, pl2.data.counts);
+  const cm2 = await call('POST', `${CP}/commit`, impT, { rows: parsed.rows, source_name: '科目.xlsx' });
+  check('沒有可以新增的科目時不建立匯入紀錄', cm2.status === 400 && (await call('GET', `/api/orgs/${oid}/imports`, impT)).data.length === 1, cm2.data);
+  check('格式錯誤的請求被擋', (await call('POST', `${CP}/plan`, impT, { rows: [] })).status === 400);
+
+  // 空白科目表：只填明細科目，上層依預設科目表自動補建；也可以自己填最上層
+  const E = 'coa2@mail.thvs.tp.edu.tw';
+  const eT = await token(E);
+  const eo = await call('POST', '/api/orgs', sa, { name: '空白科目表學校二', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: E, seed_template: false });
+  const EP = `/api/orgs/${eo.data.org.id}/imports/coa`;
+  const er = [{ row: 2, code: '1', name: '資產類' }, { row: 3, code: '1102101', name: '臺灣銀行' }, { row: 4, code: '9', name: '不明' }, { row: 5, code: '410101', name: '學費收入－日間部' }];
+  const ep = await call('POST', `${EP}/plan`, eT, { rows: er });
+  check('空白科目表：最上層 1 用檔案的名稱，其他上層依預設科目表補建', ep.data.counts.create === 3 && !ep.data.auto_parents.some((x) => x.code === '1') && ['11', '1102', '4', '41', '4101'].every((c) => ep.data.auto_parents.some((x) => x.code === c)), ep.data.auto_parents);
+  check('最上層只能是 1～5', ep.data.issues.some((x) => x.row === 4 && x.category === '找不到上層科目'));
+  const ec = await call('POST', `${EP}/commit`, eT, { rows: er, source_name: 'x.xlsx' });
+  const EA = Object.fromEntries((await call('GET', `/api/orgs/${eo.data.org.id}/accounts`, eT)).data.map((a) => [a.code, a]));
+  check('空白科目表：科目和補建的上層都建立了', ec.status === 201 && ec.data.auto_parents === 5 && ec.data.accounts_from_file === 3 && EA['1'].name === '資產類' && EA['1'].level === 1 && EA['1102101'].parent_id === EA['1102'].id && EA['410101'].category === 'revenue' && EA['410101'].normal_balance === 'credit', ec.data);
 }
 
 await dispose();

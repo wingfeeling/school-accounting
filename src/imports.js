@@ -232,8 +232,8 @@ export async function getReport(db, org, batchId) {
   // 期初開帳以確認匯入時的實際結果為準
   const issues = [...rep.issues.filter((x) => !(b.mode === 'full' && x.source === 'opening')), ...(result.issues || [])];
   return {
-    id: b.id, source_name: b.source_name, mode: b.mode, status: b.status, period_from: b.period_from, period_to: b.period_to,
-    committed_at: b.committed_at, issues, lines: rep.lines, truncated: rep.truncated,
+    id: b.id, source_name: b.source_name, source_kind: b.source_kind || 'gl', mode: b.mode, status: b.status, period_from: b.period_from, period_to: b.period_to,
+    committed_at: b.committed_at, issues, lines: rep.lines || [], rows: rep.rows || [], truncated: !!rep.truncated,
     result: { ...result, issues: undefined },
   };
 }
@@ -543,7 +543,7 @@ async function verify(db, org, req) {
 // ---------- 紀錄與復原 ----------
 export async function listBatches(db, org) {
   const rows = (await db.prepare(
-    `SELECT b.id, b.mode, b.status, b.source_name, b.period_from, b.period_to, b.line_count, b.result_json, b.created_at, b.committed_at, b.rolled_back_at,
+    `SELECT b.id, b.mode, b.source_kind, b.status, b.source_name, b.period_from, b.period_to, b.line_count, b.result_json, b.created_at, b.committed_at, b.rolled_back_at,
             COALESCE(json_array_length(b.report_json, '$.issues'), 0) AS report_issues,
             u.email AS created_by_email, r.email AS rolled_back_by_email
      FROM import_batches b JOIN users u ON u.id = b.created_by LEFT JOIN users r ON r.id = b.rolled_back_by

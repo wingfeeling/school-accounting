@@ -326,6 +326,13 @@ BEGIN SELECT RAISE(ABORT, 'lines must use a postable account'); END;
 ALTER TABLE import_batches ADD COLUMN report_json TEXT;
 `,
   },
+  {
+    name: '0005_coa_import',
+    sql: String.raw`
+-- 用 Excel 匯入會計科目：記錄這次匯入的來源是「原系統總分類帳」(gl) 還是「會計科目 Excel」(coa)
+ALTER TABLE import_batches ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'gl';
+`,
+  },
 ];
 
 // 把一份 SQL 切成單一敘述。觸發器的 BEGIN…END 都寫在同一行，所以用「行尾分號」切開即可。

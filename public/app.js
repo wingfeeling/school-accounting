@@ -97,7 +97,7 @@ async function loadMe() {
   if (!state.me.orgs.some((o) => o.id === state.orgId)) state.orgId = state.me.orgs[0]?.id || null;
   sel.value = state.orgId || '';
   sel.hidden = !state.me.orgs.length;
-  sel.onchange = () => { state.voucher = null; state.report = null; state.imp = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
+  sel.onchange = () => { state.voucher = null; state.report = null; state.imp = null; state.coa = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
 }
 
 function renderTabs() {
@@ -147,6 +147,7 @@ async function viewAccounts() {
     h('div', { class: 'spacer' }),
     h('button', { class: 'btn ghost', onclick: () => { state.accounts.forEach((a) => state.expanded.add(a.id)); draw(); } }, '全部展開'),
     h('button', { class: 'btn ghost', onclick: () => { state.expanded.clear(); draw(); } }, '全部收合'),
+    CAN.import.includes(state.role) ? h('button', { class: 'btn', title: '下載範本、填好會計科目後一次匯入', onclick: () => { state.tab = 'import'; state.coa = null; render(); } }, '⤓ 用 Excel 匯入科目') : null,
   );
 
   function draw() {
@@ -568,6 +569,8 @@ const CHUNK_LINES = 1500;
 const ACTION_LABEL = { create: ['新增', 'ok'], exists: ['沿用', ''], rename: ['沿用並改名', 'warn'] };
 
 async function viewImport() {
+  if (state.coa?.result) return coaResult(state.coa);
+  if (state.coa?.plan) return coaPreview(state.coa);
   const st = state.imp ||= {};
   if (st.result) return importResult(st);
   if (st.parsed) return importPreview(st);
@@ -591,7 +594,9 @@ async function viewImport() {
   h('div', { class: 'drop-icon' }, '⤓'), h('b', {}, '把原系統匯出的總分類帳 Excel 拖到這裡'), h('span', { class: 'muted' }, '或點一下選擇檔案（.xlsx）'), input);
   const STATUS = { committed: ['已匯入', 'ok'], rolled_back: ['已復原', 'off'] };
   return h('section', {},
-    h('div', { class: 'page-head' }, h('h2', {}, '從原系統匯入')),
+    h('div', { class: 'page-head' }, h('h2', {}, '資料匯入')),
+    coaCard(),
+    h('h3', { class: 'sub' }, '匯入原系統的總分類帳'),
     h('div', { class: 'card import-intro' },
       h('p', {}, '匯入原會計系統的總分類帳後，系統會自動：'),
       h('ol', {},
@@ -607,7 +612,7 @@ async function viewImport() {
         const r = b.result || {};
         return h('tr', {},
           h('td', { class: 'nowrap' }, fmtTime(b.committed_at || b.created_at), h('div', { class: 'muted small' }, b.created_by_email.split('@')[0])),
-          h('td', {}, b.source_name || '—', b.mode === 'accounts' ? h('span', { class: 'pill tiny' }, '只建立科目') : null),
+          h('td', {}, b.source_name || '—', b.source_kind === 'coa' ? h('span', { class: 'pill tiny' }, '會計科目 Excel') : b.mode === 'accounts' ? h('span', { class: 'pill tiny' }, '只建立科目') : null),
           h('td', { class: 'nowrap' }, b.period_from ? `${b.period_from} ～ ${b.period_to}` : '—'),
           h('td', { class: 'num' }, b.mode === 'full' ? money(r.vouchers) : `${r.accounts_created || 0} 個科目`),
           h('td', {}, r.verify ? (r.verify.matched === r.verify.checked ? h('span', { class: 'okc' }, `✓ ${r.verify.checked} 個科目一致`) : h('span', { class: 'bad' }, `${r.verify.checked - r.verify.matched} 個科目不一致`)) : ''),
@@ -615,11 +620,15 @@ async function viewImport() {
             e.target.disabled = true; e.target.classList.add('busy');
             try {
               const rep = await api('GET', `/api/orgs/${state.orgId}/imports/${b.id}/report`);
+              if (rep.source_kind === 'coa') {
+                await downloadCoaReport(rep, { source: rep.source_name, status: `已匯入（${fmtTime(rep.committed_at)}）`, autoParents: r.auto_parents });
+                return;
+              }
               const { sortIssues } = await import('./gl-import.js');
               await downloadReport({ issues: sortIssues(rep.issues), lines: rep.lines, truncated: rep.truncated },
                 { source: rep.source_name, period: rep.period_from ? { from: rep.period_from, to: rep.period_to } : null, status: `${b.status === 'rolled_back' ? '已復原' : '已匯入'}（${fmtTime(rep.committed_at)}）` });
             } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; e.target.classList.remove('busy'); }
-          } }, `⤓ ${r.skipped_problem ? `${money(r.skipped_problem)} 張未匯入` : '問題報告'}`) : h('span', { class: 'muted' }, '—')),
+          } }, `⤓ ${b.source_kind === 'coa' ? (r.accounts_failed || r.skipped_exists ? `${money((r.accounts_failed || 0) + (r.skipped_exists || 0))} 列未匯入` : '匯入報告') : r.skipped_problem ? `${money(r.skipped_problem)} 張未匯入` : '問題報告'}`) : h('span', { class: 'muted' }, '—')),
           h('td', {}, h('span', { class: 'pill ' + STATUS[b.status][1] }, STATUS[b.status][0]), b.rolled_back_at ? h('div', { class: 'muted small' }, fmtTime(b.rolled_back_at)) : null),
           h('td', { class: 'actions' }, b.can_rollback ? h('button', { class: 'link', onclick: () => dialog('復原這次匯入', [
             { name: '_n', type: 'static', label: '說明', value: `會刪除這次匯入的 ${money(r.vouchers)} 張傳票和它們的總分類帳分錄（科目會保留）。只有最近一次匯入、而且裡面的傳票都沒被沖銷時才能復原。` },
@@ -856,6 +865,158 @@ function importResult(st) {
       h('div', { class: 'v-actions' }, h('button', { class: 'btn', onclick: done }, '回到匯入'), r.mode === 'full' ? h('button', { class: 'btn primary', onclick: toTrial }, '看試算表') : null)),
     issues.length ? reportCard(issues, () => downloadReport(st.report, { source: st.fileName, period: p.period, status: r.mode === 'full' ? `已匯入（${fmtTime(new Date().toISOString())}）` : '只建立科目' }),
       '修正問題後，可以重新匯入同一個檔案：已匯入的傳票會自動略過、不會重複，期初開帳也只會補差額。') : null);
+}
+
+// ---------- 用 Excel 匯入會計科目 ----------
+const COA_ROWS_PREVIEW = 300;
+function saveFile(bytes, name) {
+  const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  const a = h('a', { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const rocStamp = () => { const d = new Date(); return `${d.getFullYear() - 1911}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
+const safeName = (s) => String(s || '').replace(/\.xlsx$/i, '').replace(/[\\/:*?"<>|#%]/g, '_');
+
+async function downloadCoaTemplate() {
+  const [{ writeXlsx }, { templateSheets }] = await Promise.all([import('./xlsx-write.js'), import('./coa-import.js')]);
+  const accounts = await api('GET', `/api/orgs/${state.orgId}/accounts`);
+  saveFile(writeXlsx(templateSheets(accounts, { school: orgName() })), `會計科目匯入範本_${safeName(orgName()) || '學校'}.xlsx`);
+}
+async function downloadCoaReport(rep, meta) {
+  const [{ writeXlsx }, { coaReportSheets }] = await Promise.all([import('./xlsx-write.js'), import('./coa-import.js')]);
+  saveFile(writeXlsx(coaReportSheets(rep, { school: orgName(), ...meta })), `${safeName(meta.source) || '會計科目'}_匯入報告_${rocStamp()}.xlsx`);
+}
+
+function coaCard() {
+  const input = h('input', { type: 'file', accept: '.xlsx', hidden: true, onchange: (e) => e.target.files[0] && readFile(e.target.files[0]) });
+  const status = h('p', { class: 'muted', hidden: true });
+  async function readFile(file) {
+    status.hidden = false; status.className = 'muted'; status.textContent = `正在讀取 ${file.name}…`;
+    try {
+      const [{ readXlsx }, { parseCoaSheets }] = await Promise.all([import('./xlsx.js'), import('./coa-import.js')]);
+      const parsed = parseCoaSheets(await readXlsx(await file.arrayBuffer()));
+      if (!parsed.rows.length) throw new Error(parsed.problems[0]);
+      const plan = await api('POST', `/api/orgs/${state.orgId}/imports/coa/plan`, { rows: parsed.rows });
+      state.coa = { fileName: file.name, sheet: parsed.sheet, rows: parsed.rows, plan };
+      render();
+    } catch (err) { status.className = 'error'; status.textContent = err.message; }
+  }
+  const tplBtn = h('button', { class: 'btn', onclick: async () => {
+    tplBtn.disabled = true; tplBtn.classList.add('busy');
+    try { await downloadCoaTemplate(); } catch (err) { toast(err.message || '下載失敗', true); } finally { tplBtn.disabled = false; tplBtn.classList.remove('busy'); }
+  } }, '⤓ 下載範本（Excel）');
+  const drop = h('div', { class: 'drop', tabindex: 0, onclick: () => input.click(), onkeydown: (e) => { if (e.key === 'Enter') input.click(); },
+    ondragover: (e) => { e.preventDefault(); drop.classList.add('over'); }, ondragleave: () => drop.classList.remove('over'),
+    ondrop: (e) => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) readFile(f); } },
+  h('div', { class: 'drop-icon' }, '⤓'), h('b', {}, '把填好的會計科目範本拖到這裡'), h('span', { class: 'muted' }, '或點一下選擇檔案（.xlsx）'), input);
+  return [
+    h('h3', { class: 'sub' }, '匯入會計科目（Excel）'),
+    h('div', { class: 'card import-intro' },
+      h('ol', {},
+        h('li', {}, h('b', {}, '下載範本：'), '範本裡附有填寫說明，以及新系統目前的科目表可以對照'),
+        h('li', {}, h('b', {}, '填入科目：'), '一列一個科目，只有「科目代碼」和「科目名稱」必填。上層科目可以空白，系統會依代碼自動找'),
+        h('li', {}, h('b', {}, '匯入：'), '先預覽，確認後一次建立。新系統已經有的科目、有問題的列會略過，整理成報告，可以匯出 Excel')),
+      h('div', { class: 'toolbar' }, tplBtn),
+      drop, status),
+  ];
+}
+
+const COA_STATUS = { create: ['新增', 'ok'], exists: ['已有，略過', ''], skip: ['不匯入', 'off'] };
+function coaIssueTable(issues, levelText) {
+  return h('div', { class: 'table-wrap issues-wrap' }, h('table', { class: 'grid issues' },
+    h('thead', {}, h('tr', {}, ['處理結果', '問題類別', 'Excel 列', '科目', '問題說明', '備註（處理建議）'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, issues.slice(0, ISSUE_PREVIEW).map((x) => h('tr', {},
+      h('td', { class: 'nowrap' }, h('span', { class: 'pill ' + (x.category === '科目已存在' ? '' : x.level === 'skip' ? 'off' : 'warn') }, levelText(x))),
+      h('td', { class: 'nowrap' }, x.category),
+      h('td', { class: 'num' }, x.row ? `第 ${x.row} 列` : ''),
+      h('td', { class: 'small' }, x.code ? h('span', { class: 'code' }, x.code) : '', x.name ? h('div', { class: 'muted' }, x.name) : null),
+      h('td', { class: 'small' }, x.detail),
+      h('td', { class: 'small muted' }, x.hint))))),
+    issues.length > ISSUE_PREVIEW ? h('p', { class: 'muted small pad' }, `只顯示前 ${ISSUE_PREVIEW} 筆，共 ${money(issues.length)} 筆，完整內容請匯出 Excel。`) : null);
+}
+async function coaReportCard(rep, meta, intro) {
+  const { levelText } = await import('./coa-import.js');
+  const issues = rep.issues;
+  const skip = issues.filter((x) => x.level === 'skip' && x.category !== '科目已存在').length;
+  const exists = issues.filter((x) => x.category === '科目已存在').length;
+  const warn = issues.length - skip - exists;
+  const btn = h('button', { class: 'btn', onclick: async () => {
+    btn.disabled = true; btn.classList.add('busy');
+    try { await downloadCoaReport(rep, meta); } catch (err) { toast(err.message || '匯出失敗', true); } finally { btn.disabled = false; btn.classList.remove('busy'); }
+  } }, '⤓ 匯出報告（Excel）');
+  const parts = [skip ? `有問題不匯入 ${money(skip)} 筆` : null, exists ? `已有這個科目略過 ${money(exists)} 筆` : null, warn ? `請留意 ${money(warn)} 筆` : null].filter(Boolean);
+  return [
+    h('div', { class: 'page-head report-head' }, h('h3', { class: 'sub' }, `問題報告（${parts.join('、') || '沒有問題'}）`), btn),
+    intro ? h('p', { class: 'muted small' }, intro) : null,
+    issues.length ? coaIssueTable(issues, levelText) : null,
+  ];
+}
+
+async function coaPreview(st) {
+  const pl = st.plan; const c = pl.counts;
+  const back = () => { state.coa = null; render(); };
+  const willCreate = c.create + c.auto_parents;
+  const kpi = (n, l, sub) => h('div', { class: 'kpi' }, h('b', {}, n), h('span', {}, l), sub ? h('small', { class: 'muted' }, sub) : null);
+  const meta = { source: st.fileName, status: '匯入前預覽（尚未匯入）', autoParents: c.auto_parents };
+
+  function run() {
+    const summary = `會新增 ${c.create} 個科目${c.auto_parents ? `，另外依私立學校預設科目表自動補建 ${c.auto_parents} 個上層科目` : ''}${c.to_control ? `；${c.to_control} 個既有科目會改成統制科目` : ''}。`
+      + `${c.exists ? `新系統已經有的 ${c.exists} 個科目會略過。` : ''}${c.failed ? `有問題的 ${c.failed} 列不會匯入。` : ''}略過的原因會整理成報告，可以匯出 Excel。`;
+    dialog('確認匯入會計科目', [{ name: '_n', type: 'static', label: '內容', value: summary }], async () => {
+      const res = await api('POST', `/api/orgs/${state.orgId}/imports/coa/commit`, { rows: st.rows, source_name: st.fileName });
+      st.result = res;
+      state.accounts = [];
+      toast(`已新增 ${res.accounts_created} 個科目`);
+      render();
+    }, `匯入 ${willCreate} 個科目`);
+  }
+
+  const shown = pl.rows.slice(0, COA_ROWS_PREVIEW);
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: back }, '← 重新選擇檔案'), h('h2', {}, '匯入會計科目預覽'), h('span', { class: 'muted' }, `${st.fileName}（工作表「${st.sheet}」）`)),
+    h('div', { class: 'kpis' },
+      kpi(money(c.total), '列科目', '檔案裡填寫的列數'),
+      kpi(money(c.create), '個會新增', c.auto_parents ? `另外自動補建 ${c.auto_parents} 個上層科目` : null),
+      kpi(money(c.exists), '個已有，略過', '新系統已經有這個代碼，不會修改'),
+      kpi(money(c.failed), '列有問題，不匯入', c.failed ? '原因和處理建議請看下方報告' : null)),
+    c.auto_parents ? h('p', { class: 'notice' }, `新系統和檔案裡都沒有這些上層科目，會依私立學校預設科目表自動補建：${pl.auto_parents.map((x) => `${x.code} ${x.name}`).join('、')}。這些是統制科目，名稱之後可以到「會計科目」修改。`) : null,
+    c.to_control ? h('p', { class: 'notice warn' }, `這些新系統的明細科目底下會加上子科目，改為統制科目（不能直接記帳）：${pl.to_control.map((x) => `${x.code} ${x.name}`).join('、')}`) : null,
+    pl.issues.length ? await coaReportCard(pl, meta, '有問題的列不會擋下整批匯入：可以建立的科目照常建立，其餘略過。修正後重新匯入同一個檔案即可，已經建立的科目會自動略過。') : null,
+    h('h3', { class: 'sub' }, '逐列結果'),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['Excel 列', '代碼', '名稱', '結果', '放在', '明細／統制', '正常餘額', '說明'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, shown.map((r) => h('tr', { class: r.status === 'skip' ? 'err' : '' },
+        h('td', { class: 'num' }, r.row), h('td', { class: 'code' }, r.code), h('td', {}, r.name),
+        h('td', { class: 'nowrap' }, h('span', { class: 'pill ' + COA_STATUS[r.status][1] }, COA_STATUS[r.status][0])),
+        h('td', { class: 'small nowrap' }, r.parent_code || (r.status === 'create' ? '（最上層）' : '')),
+        h('td', { class: 'nowrap' }, r.status === 'create' ? (r.postable ? '明細' : '統制') : ''),
+        h('td', { class: 'nowrap' }, r.status === 'create' ? (r.normal_balance === 'credit' ? '貸' : '借') : ''),
+        h('td', { class: 'small' + (r.status === 'skip' ? ' bad' : ' muted') }, r.status === 'create' ? '' : r.note))))),
+      pl.rows.length > COA_ROWS_PREVIEW ? h('p', { class: 'muted small pad' }, `只顯示前 ${COA_ROWS_PREVIEW} 列，共 ${money(pl.rows.length)} 列，完整內容請匯出報告。`) : null),
+    h('div', { class: 'v-actions sticky-actions' },
+      h('button', { class: 'btn ghost', onclick: back }, '取消'),
+      h('button', { class: 'btn primary', disabled: !willCreate, onclick: run,
+        title: willCreate ? '' : c.exists === c.total ? '檔案裡的科目新系統都已經有了，沒有要新增的科目' : '沒有可以新增的科目，原因請看問題報告' },
+      willCreate ? `匯入 ${willCreate} 個科目` : '沒有可以匯入的科目')));
+}
+
+async function coaResult(st) {
+  const r = st.result;
+  const done = () => { state.coa = null; render(); };
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, r.accounts_failed ? '會計科目匯入完成（部分列未匯入）' : '會計科目匯入完成')),
+    h('div', { class: 'card result' },
+      h('div', { class: 'big-ok' }, '✓'),
+      h('ul', {},
+        h('li', {}, `新增 ${r.accounts_from_file} 個科目${r.auto_parents ? `，另外自動補建 ${r.auto_parents} 個上層科目` : ''}`),
+        r.to_control ? h('li', {}, `${r.to_control} 個既有科目改為統制科目`) : null,
+        r.skipped_exists ? h('li', {}, `${r.skipped_exists} 個科目新系統已經有了，略過`) : null,
+        r.accounts_failed ? h('li', { class: 'bad' }, `${r.accounts_failed} 列有問題，沒有匯入（原因見報告）`) : null),
+      h('div', { class: 'v-actions' }, h('button', { class: 'btn', onclick: done }, '回到資料匯入'),
+        h('button', { class: 'btn primary', onclick: () => { state.coa = null; state.tab = 'accounts'; render(); } }, '看會計科目表'))),
+    r.issues.length ? await coaReportCard(r, { source: st.fileName, status: `已匯入（${fmtTime(new Date().toISOString())}）`, autoParents: r.auto_parents },
+      '修正問題後，可以重新匯入同一個檔案：已經建立的科目會自動略過，不會重複。之後在「資料匯入」的匯入紀錄裡也可以再匯出這份報告。') : null);
 }
 
 const rocDateText = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${y - 1911}/${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}`; };

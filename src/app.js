@@ -7,6 +7,7 @@ import { HttpError, json, now, uuid, csv, str, auditStmt } from './util.js';
 import * as V from './vouchers.js';
 import * as R from './reports.js';
 import * as I from './imports.js';
+import * as C from './coa-import.js';
 import { ensureSchema } from './schema.js';
 
 export const ROLES = {
@@ -414,6 +415,15 @@ export function createApp({ verify = verifyFirebaseToken } = {}) {
         if (rm[2] === 'trial-balance') return json(await R.trialBalance(db, org, url));
         if (rm[2] === 'ledger') return json(await R.ledger(db, org, url));
         if (rm[2] === 'journal') return json(await R.journal(db, org, url));
+      }
+
+      // 用 Excel 匯入會計科目（要放在下面的 imports/:id 前面）
+      const cm = path.match(/^\/api\/orgs\/([^/]+)\/imports\/coa\/(plan|commit)$/);
+      if (cm && method === 'POST') {
+        const { org, role } = await orgAccess(db, ctx, cm[1]);
+        need(role, 'imports.manage');
+        if (cm[2] === 'plan') return json(await C.plan(db, org, body));
+        return json(await C.commit(db, ctx, org, body), 201);
       }
 
       const im = path.match(/^\/api\/orgs\/([^/]+)\/imports(?:\/(plan)|\/([^/]+)(?:\/(lines|commit|rollback|report))?)?$/);
