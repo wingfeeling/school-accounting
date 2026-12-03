@@ -8,6 +8,7 @@ import * as V from './vouchers.js';
 import * as R from './reports.js';
 import * as I from './imports.js';
 import * as C from './coa-import.js';
+import * as P from './parties.js';
 import { ensureSchema } from './schema.js';
 
 export const ROLES = {
@@ -30,6 +31,8 @@ const PERMS = {
   'org.settings': ['admin'],
   'audit.read': ['admin', 'accountant', 'approver'],
   'imports.manage': ['admin'],                            // 匯入會直接過帳，只開放系統管理員
+  'parties.read': ['admin', 'accountant', 'cashier', 'approver', 'viewer'],
+  'parties.write': ['admin', 'accountant'],               // 新增、修改、停用、匯入客戶供應商
 };
 
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -388,6 +391,29 @@ export function createApp({ verify = verifyFirebaseToken } = {}) {
           if (subId && method === 'PATCH') { need(role, 'accounts.write'); return json(await updateAccount(db, ctx, org, subId, body)); }
         }
         if (sub === 'audit' && !subId && method === 'GET') { need(role, 'audit.read'); return json(await listAudit(db, org.id, url)); }
+      }
+
+      // 客戶供應商對照表
+      const pm = path.match(/^\/api\/orgs\/([^/]+)\/parties(?:\/(import\/plan|import\/commit|imports)(?:\/([^/]+)\/report)?|\/([^/]+))?$/);
+      if (pm) {
+        const [, orgId, special, importId, pid] = pm;
+        const { org, role } = await orgAccess(db, ctx, orgId);
+        if (special === 'import/plan' && method === 'POST' && !importId) { need(role, 'parties.write'); return json(await P.plan(db, org, body)); }
+        if (special === 'import/commit' && method === 'POST' && !importId) { need(role, 'parties.write'); return json(await P.commit(db, ctx, org, body), 201); }
+        if (special === 'imports' && method === 'GET') {
+          need(role, 'parties.write');
+          return json(importId ? await P.getReport(db, org, importId) : await P.listImports(db, org));
+        }
+        if (!special && !pid && method === 'GET') { need(role, 'parties.read'); return json(await P.list(db, org)); }
+        if (!special && !pid && method === 'POST') { need(role, 'parties.write'); return json(await P.create(db, ctx, org, body), 201); }
+        if (!special && pid && method === 'PATCH') { need(role, 'parties.write'); return json(await P.update(db, ctx, org, pid, body)); }
+      }
+
+      const pj = path.match(/^\/api\/orgs\/([^/]+)\/projects$/);
+      if (pj && method === 'GET') {
+        const { org, role } = await orgAccess(db, ctx, pj[1]);
+        need(role, 'vouchers.read');
+        return json(await V.projects(db, org));
       }
 
       const vm = path.match(/^\/api\/orgs\/([^/]+)\/vouchers(?:\/([^/]+)(?:\/(submit|reject|post|void|reverse))?)?$/);

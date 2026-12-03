@@ -13,6 +13,12 @@ export const STATUS = { draft: '草稿', submitted: '待核准', posted: '已過
 const MAX_LINES = 200;
 const MAX_AMOUNT = 999_999_999_999; // 一兆以下
 const CASH_PREFIXES = ['1101', '1102']; // 現金、銀行存款（含其子科目）
+// 應收、應付、預付、預收、代收付、保證金這類「往來科目」，依會計原則要記錄對象，之後才查得到欠誰、誰欠學校多少
+const PARTY_PREFIXES = ['1104', '1105', '1106', '1109', '1202', '1501', '1503', '2102', '2103', '2104', '2105', '2106', '2107', '2202', '2301'];
+export const needsParty = (code) => PARTY_PREFIXES.some((p) => code.startsWith(p));
+// 系統自動編號的格式（115-收-00001）。手動指定的號碼不能用這個格式，否則可能和之後的自動編號撞號
+const AUTO_NUMBER_RE = /^\d+-[收支轉]-\d+$/;
+const PROJECT_RE = /^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff\-_.\/]{0,29}$/;
 
 // 民國學年度：會計年度起始月之後算當年，之前算前一年。起始月為 1 月時就是民國年。
 export function fiscalYear(dateStr, startMonth) {
@@ -50,6 +56,15 @@ async function parseLines(db, org, raw) {
     ).bind(org.id, ...chunk).all()).results;
     for (const r of rows) accs[r.id] = r;
   }
+  const pids = [...new Set(raw.map((l) => l?.party_id).filter((x) => typeof x === 'string' && x))];
+  const parties = {};
+  for (let i = 0; i < pids.length; i += 90) {
+    const chunk = pids.slice(i, i + 90);
+    const rows = (await db.prepare(
+      `SELECT id, code, short_name, is_active FROM parties WHERE org_id = ? AND id IN (${chunk.map(() => '?').join(',')})`
+    ).bind(org.id, ...chunk).all()).results;
+    for (const r of rows) parties[r.id] = r;
+  }
   return raw.map((l, i) => {
     const label = `第 ${i + 1} 行`;
     if (!l || typeof l !== 'object') throw new HttpError(400, `${label}格式錯誤`);
@@ -61,7 +76,16 @@ async function parseLines(db, org, raw) {
     const credit = amount(l.credit, label);
     if (debit && credit) throw new HttpError(400, `${label}：借方和貸方只能填一邊`);
     if (!debit && !credit) throw new HttpError(400, `${label}：請填借方或貸方金額`);
-    return { account_id: acc.id, code: acc.code, debit, credit, memo: str(l.memo, `${label}摘要`, { max: 200, required: false }) };
+    let party = null;
+    if (l.party_id) {
+      party = parties[l.party_id];
+      if (!party) throw new HttpError(400, `${label}：找不到這個客戶供應商，請從清單選擇`);
+      if (!party.is_active) throw new HttpError(400, `${label}：客戶供應商 ${party.code} ${party.short_name} 已停用`);
+    }
+    const project = String(l.project_code ?? '').trim().replace(/[Ａ-Ｚａ-ｚ０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)) || null;
+    if (project && !PROJECT_RE.test(project)) throw new HttpError(400, `${label}：專案代號「${project}」只能用中英文、數字和 - _ . /，最多 30 個字`);
+    return { account_id: acc.id, code: acc.code, debit, credit, memo: str(l.memo, `${label}摘要`, { max: 200, required: false }),
+      party_id: party?.id || null, party_code: party?.code || null, project_code: project };
   });
 }
 
@@ -84,19 +108,21 @@ function warnings(type, lines) {
   if (type === 'receipt' && !lines.some((l) => l.debit && isCash(l.code))) w.push('收入傳票通常會借記「現金」或「銀行存款」，請確認傳票種類是否正確');
   if (type === 'payment' && !lines.some((l) => l.credit && isCash(l.code))) w.push('支出傳票通常會貸記「現金」或「銀行存款」，請確認傳票種類是否正確');
   if (type === 'transfer' && lines.some((l) => isCash(l.code))) w.push('轉帳傳票通常不涉及現金或銀行存款，若有收付款建議改用收入或支出傳票');
+  const noParty = lines.map((l, i) => [l, i]).filter(([l]) => needsParty(l.code) && !l.party_id);
+  if (noParty.length) w.push(`第 ${noParty.map(([, i]) => i + 1).join('、')} 行是應收、應付或預收付這類往來科目，建議填上客戶供應商，之後才查得到是哪一家的款項`);
   return w;
 }
 
 function lineStmts(db, voucherId, orgId, lines) {
   return lines.map((l, i) => db.prepare(
-    'INSERT INTO voucher_lines (id, voucher_id, org_id, line_no, account_id, debit, credit, memo) VALUES (?,?,?,?,?,?,?,?)'
-  ).bind(uuid(), voucherId, orgId, i + 1, l.account_id, l.debit, l.credit, l.memo));
+    'INSERT INTO voucher_lines (id, voucher_id, org_id, line_no, account_id, debit, credit, memo, party_id, project_code) VALUES (?,?,?,?,?,?,?,?,?,?)'
+  ).bind(uuid(), voucherId, orgId, i + 1, l.account_id, l.debit, l.credit, l.memo, l.party_id ?? null, l.project_code ?? null));
 }
 
 const snapshot = (v, lines) => ({
   number: v.number, voucher_type: v.voucher_type, voucher_date: v.voucher_date, description: v.description,
-  counterparty: v.counterparty, total: v.total, status: v.status,
-  lines: lines?.map((l) => ({ code: l.code, debit: l.debit, credit: l.credit, memo: l.memo })),
+  counterparty: v.counterparty, total: v.total, status: v.status, attachments: v.attachments ?? 0,
+  lines: lines?.map((l) => ({ code: l.code, debit: l.debit, credit: l.credit, memo: l.memo, party: l.party_code || undefined, project: l.project_code || undefined })),
 });
 
 async function getVoucher(db, org, id) {
@@ -107,8 +133,10 @@ async function getVoucher(db, org, id) {
 
 async function getLines(db, voucherId) {
   return (await db.prepare(
-    `SELECT l.id, l.line_no, l.account_id, a.code, a.name AS account_name, l.debit, l.credit, l.memo
-     FROM voucher_lines l JOIN accounts a ON a.id = l.account_id WHERE l.voucher_id = ? ORDER BY l.line_no`
+    `SELECT l.id, l.line_no, l.account_id, a.code, a.name AS account_name, l.debit, l.credit, l.memo,
+            l.party_id, p.code AS party_code, p.short_name AS party_name, l.project_code
+     FROM voucher_lines l JOIN accounts a ON a.id = l.account_id LEFT JOIN parties p ON p.id = l.party_id
+     WHERE l.voucher_id = ? ORDER BY l.line_no`
   ).bind(voucherId).all()).results;
 }
 
@@ -121,6 +149,17 @@ function header(body, org, base = {}) {
   if (body.voucher_date !== undefined || !base.voucher_date) out.voucher_date = date(body.voucher_date);
   if (body.description !== undefined || !base.description) out.description = str(body.description, '摘要', { max: 300 });
   if (body.counterparty !== undefined) out.counterparty = str(body.counterparty, '收付款對象', { max: 100, required: false });
+  if (body.number !== undefined) {
+    const n = String(body.number ?? '').trim().replace(/[Ａ-Ｚａ-ｚ０-９－]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+    if (n && (n.length > 30 || /\s/.test(n))) throw new HttpError(400, '傳票號碼最多 30 個字，不能有空白');
+    if (n && AUTO_NUMBER_RE.test(n)) throw new HttpError(400, `「${n}」是系統自動編號的格式（例如 115-收-00001），手動指定的號碼請改用其他格式，或留空讓系統在核准時自動編號`);
+    out.number = n || null;
+  }
+  if (body.attachments !== undefined) {
+    const a = body.attachments === '' || body.attachments === null ? 0 : Number(body.attachments);
+    if (!Number.isInteger(a) || a < 0 || a > 999) throw new HttpError(400, '附件張數必須是 0～999 的整數');
+    out.attachments = a;
+  }
   out.fiscal_year = fiscalYear(out.voucher_date, org.fiscal_year_start_month);
   return out;
 }
@@ -180,20 +219,42 @@ export async function detail(db, org, id) {
 
 // ---------- 草稿 ----------
 
+// 手動指定的傳票號碼不能和其他傳票（包括草稿、已作廢的）重複
+async function assertNumberFree(db, org, number, selfId) {
+  if (!number) return;
+  const other = await db.prepare('SELECT status, voucher_date FROM vouchers WHERE org_id = ? AND number = ? AND id <> ?').bind(org.id, number, selfId).first();
+  if (other) throw new HttpError(409, `傳票號碼 ${number} 已經被另一張傳票使用了（${STATUS[other.status]}，${other.voucher_date}），請換一個號碼或留空自動編號`);
+}
+async function numberGuard(fn, number) {
+  try { return await fn(); } catch (err) {
+    if (number && /UNIQUE/i.test(String(err.message))) throw new HttpError(409, `傳票號碼 ${number} 已經被另一張傳票使用了，請換一個號碼或留空自動編號`);
+    throw err;
+  }
+}
+
+// 專案代號清單（輸入傳票時的提示）：曾經用過的代號
+export async function projects(db, org) {
+  return (await db.prepare(
+    `SELECT project_code AS code, COUNT(*) AS n, MAX(v.voucher_date) AS last_date FROM voucher_lines l JOIN vouchers v ON v.id = l.voucher_id
+     WHERE l.org_id = ? AND project_code IS NOT NULL AND v.status <> 'void' GROUP BY project_code ORDER BY project_code`
+  ).bind(org.id).all()).results;
+}
+
 export async function create(db, ctx, org, body) {
   const h = header(body, org);
   const lines = await parseLines(db, org, body.lines ?? []);
   const id = uuid();
   const total = totals(lines).debit;
-  const v = { id, ...h, counterparty: h.counterparty ?? null, total, status: 'draft', number: null };
-  await db.batch([
+  const v = { id, ...h, counterparty: h.counterparty ?? null, total, status: 'draft', number: h.number ?? null, attachments: h.attachments ?? 0 };
+  await assertNumberFree(db, org, v.number, id);
+  await numberGuard(() => db.batch([
     db.prepare(
-      `INSERT INTO vouchers (id, org_id, voucher_type, voucher_date, fiscal_year, description, counterparty, total, created_by)
-       VALUES (?,?,?,?,?,?,?,?,?)`
-    ).bind(id, org.id, v.voucher_type, v.voucher_date, v.fiscal_year, v.description, v.counterparty, total, ctx.user.id),
+      `INSERT INTO vouchers (id, org_id, voucher_type, voucher_date, fiscal_year, description, counterparty, total, created_by, number, attachments)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`
+    ).bind(id, org.id, v.voucher_type, v.voucher_date, v.fiscal_year, v.description, v.counterparty, total, ctx.user.id, v.number, v.attachments),
     ...lineStmts(db, id, org.id, lines),
     auditStmt(db, ctx, { org_id: org.id, action: 'create', entity: 'voucher', entity_id: id, after: snapshot(v, lines) }),
-  ]);
+  ]), v.number);
   return detail(db, org, id);
 }
 
@@ -205,18 +266,19 @@ export async function update(db, ctx, org, id, body) {
   const lines = body.lines !== undefined ? await parseLines(db, org, body.lines) : beforeLines;
   const total = totals(lines).debit;
   const after = { ...before, ...h, total };
+  await assertNumberFree(db, org, after.number, id);
   const stmts = [
     db.prepare(
-      `UPDATE vouchers SET voucher_type=?, voucher_date=?, fiscal_year=?, description=?, counterparty=?, total=?, updated_at=?
+      `UPDATE vouchers SET voucher_type=?, voucher_date=?, fiscal_year=?, description=?, counterparty=?, total=?, number=?, attachments=?, updated_at=?
        WHERE id=? AND status='draft'`
-    ).bind(after.voucher_type, after.voucher_date, after.fiscal_year, after.description, after.counterparty ?? null, total, now(), id),
+    ).bind(after.voucher_type, after.voucher_date, after.fiscal_year, after.description, after.counterparty ?? null, total, after.number ?? null, after.attachments ?? 0, now(), id),
   ];
   if (body.lines !== undefined) {
     stmts.push(db.prepare('DELETE FROM voucher_lines WHERE voucher_id = ?').bind(id), ...lineStmts(db, id, org.id, lines));
   }
   stmts.push(auditStmt(db, ctx, { org_id: org.id, action: 'update', entity: 'voucher', entity_id: id,
     before: snapshot(before, beforeLines), after: snapshot(after, lines) }));
-  await db.batch(stmts);
+  await numberGuard(() => db.batch(stmts), after.number);
   return detail(db, org, id);
 }
 
@@ -265,13 +327,15 @@ export async function voidDraft(db, ctx, org, id, body) {
 function postStmts(db, ctx, org, v, at) {
   const ch = TYPE_CHAR[v.voucher_type];
   return [
+    // 有手動指定號碼的傳票不佔用自動編號
     db.prepare(
-      `INSERT INTO voucher_sequences (org_id, fiscal_year, voucher_type, last_no) VALUES (?,?,?,1)
+      `INSERT INTO voucher_sequences (org_id, fiscal_year, voucher_type, last_no)
+       SELECT ?1, ?2, ?3, 1 WHERE (SELECT number FROM vouchers WHERE id = ?4) IS NULL
        ON CONFLICT (org_id, fiscal_year, voucher_type) DO UPDATE SET last_no = last_no + 1`
-    ).bind(org.id, v.fiscal_year, v.voucher_type),
+    ).bind(org.id, v.fiscal_year, v.voucher_type, v.id),
     db.prepare(
       `UPDATE vouchers SET status='posted', posted_by=?, posted_at=?, updated_at=?,
-         number = ? || '-' || ? || '-' || printf('%05d', (SELECT last_no FROM voucher_sequences WHERE org_id=? AND fiscal_year=? AND voucher_type=?))
+         number = COALESCE(number, ? || '-' || ? || '-' || printf('%05d', (SELECT last_no FROM voucher_sequences WHERE org_id=? AND fiscal_year=? AND voucher_type=?)))
        WHERE id=? AND status='submitted'`
     ).bind(ctx.user.id, at, at, String(v.fiscal_year), ch, org.id, v.fiscal_year, v.voucher_type, v.id),
     db.prepare(

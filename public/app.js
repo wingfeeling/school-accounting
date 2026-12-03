@@ -28,9 +28,9 @@ const CATEGORY = { asset: '資產', liability: '負債', equity: '淨值', reven
 const NORMAL = { debit: '借', credit: '貸' };
 const ACTION = { create: '新增', update: '修改', seed: '套用範本', submit: '送審', reject: '退回', post: '核准過帳', void: '作廢', reverse: '沖銷', import: '匯入', rollback: '復原匯入' };
 const FIELD = { name: '名稱', description: '說明', normal_balance: '正常餘額', is_postable: '明細／統制', is_active: '啟用狀態' };
-const ENTITY = { org: '學校', membership: '成員', account: '科目', accounts: '科目表', voucher: '傳票', import: '原系統資料' };
+const ENTITY = { org: '學校', membership: '成員', account: '科目', accounts: '科目表', voucher: '傳票', import: '原系統資料', party: '客戶供應商', party_import: '客戶供應商匯入' };
 const CAN = {
-  write: ['admin', 'accountant'], vwrite: ['admin', 'accountant', 'cashier'], approve: ['admin', 'approver'], members: ['admin'], audit: ['admin', 'accountant', 'approver'], settings: ['admin'], import: ['admin'],
+  write: ['admin', 'accountant'], vwrite: ['admin', 'accountant', 'cashier'], approve: ['admin', 'approver'], party: ['admin', 'accountant'], members: ['admin'], audit: ['admin', 'accountant', 'approver'], settings: ['admin'], import: ['admin'],
 };
 
 const state = { auth: null, me: null, orgId: localStorage.getItem('orgId'), role: null, tab: 'vouchers', voucher: null, vfilter: 'open', vq: '', accounts: [], expanded: new Set(), showInactive: false, q: '' };
@@ -97,7 +97,7 @@ async function loadMe() {
   if (!state.me.orgs.some((o) => o.id === state.orgId)) state.orgId = state.me.orgs[0]?.id || null;
   sel.value = state.orgId || '';
   sel.hidden = !state.me.orgs.length;
-  sel.onchange = () => { state.voucher = null; state.report = null; state.imp = null; state.coa = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
+  sel.onchange = () => { state.voucher = null; state.report = null; state.imp = null; state.coa = null; state.party = null; state.pimp = null; state.orgId = sel.value; localStorage.setItem('orgId', sel.value); state.expanded.clear(); render(); };
 }
 
 function renderTabs() {
@@ -108,6 +108,7 @@ function renderTabs() {
     tabs.push(['vouchers', '傳票']);
     tabs.push(['reports', '報表']);
     tabs.push(['accounts', '會計科目']);
+    tabs.push(['parties', '客戶供應商']);
     if (CAN.import.includes(state.role)) tabs.push(['import', '資料匯入']);
     if (CAN.members.includes(state.role)) tabs.push(['members', '成員與權限']);
     if (CAN.audit.includes(state.role)) tabs.push(['audit', '稽核紀錄']);
@@ -116,7 +117,7 @@ function renderTabs() {
   if (state.me.user.is_super_admin) tabs.push(['orgs', '所有學校']);
   if (!tabs.some(([k]) => k === state.tab)) state.tab = tabs[0]?.[0];
   $('tabs').replaceChildren(...tabs.map(([k, l]) =>
-    h('button', { class: 'tab' + (k === state.tab ? ' on' : ''), onclick: () => { state.tab = k; state.voucher = null; render(); } }, l)));
+    h('button', { class: 'tab' + (k === state.tab ? ' on' : ''), onclick: () => { state.tab = k; state.voucher = null; state.party = null; state.pimp = null; render(); } }, l)));
   if (org) $('tabs').append(h('span', { class: 'role-chip' }, '我的角色：' + state.me.roles[state.role]));
 }
 
@@ -126,7 +127,7 @@ async function render() {
   view.replaceChildren(h('p', { class: 'muted' }, '載入中…'));
   try {
     if (!state.tab) return view.replaceChildren(h('div', { class: 'empty' }, h('h2', {}, '尚未加入任何學校'), h('p', { class: 'muted' }, '請聯絡學校的系統管理員把你的帳號加入名單。')));
-    const fn = { vouchers: viewVouchers, reports: viewReports, accounts: viewAccounts, members: viewMembers, audit: viewAudit, settings: viewSettings, orgs: viewOrgs, import: viewImport }[state.tab];
+    const fn = { vouchers: viewVouchers, reports: viewReports, accounts: viewAccounts, members: viewMembers, audit: viewAudit, settings: viewSettings, orgs: viewOrgs, import: viewImport, parties: viewParties }[state.tab];
     view.replaceChildren(await fn());
   } catch (err) {
     view.replaceChildren(h('p', { class: 'error' }, err.message));
@@ -233,6 +234,9 @@ async function viewAccounts() {
 
 // ---------- 傳票 ----------
 const VTYPE = { receipt: '收入傳票', payment: '支出傳票', transfer: '轉帳傳票' };
+// 往來科目（應收、應付、預收付、代收付、保證金）：建議填客供商（和後端 vouchers.js 的清單相同）
+const PARTY_PREFIXES = ['1104', '1105', '1106', '1109', '1202', '1501', '1503', '2102', '2103', '2104', '2105', '2106', '2107', '2202', '2301'];
+const NEEDS_PARTY = (code) => PARTY_PREFIXES.some((p) => code.startsWith(p));
 const VSTATUS = { draft: ['草稿', ''], submitted: ['待核准', 'warn'], posted: ['已過帳', 'ok'], reversed: ['已沖銷', 'off'], void: ['已作廢', 'off'] };
 const money = (n) => (n || n === 0 ? Number(n).toLocaleString('zh-TW') : '');
 const parseMoney = (s) => { const t = String(s || '').replace(/[,\s]/g, ''); return t === '' ? 0 : Number(t); };
@@ -310,7 +314,8 @@ async function voucherDetail(id) {
     h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: back }, '← 傳票列表')),
     h('div', { class: 'voucher card' },
       h('div', { class: 'v-head' },
-        h('div', {}, h('div', { class: 'v-type' }, VTYPE[v.voucher_type]), h('div', { class: 'v-num code' }, v.number || '（過帳後編號）')),
+        h('div', {}, h('div', { class: 'v-type' }, VTYPE[v.voucher_type]), h('div', { class: 'v-num code' },
+          v.number ? (['draft', 'submitted'].includes(v.status) ? `${v.number}（指定號碼，核准後使用）` : v.number) : '（核准時自動編號）')),
         h('div', { class: 'spacer' }), statusPill(v.status)),
       v.reject_reason && v.status === 'draft' ? h('p', { class: 'notice warn' }, `主管退回：${v.reject_reason}`) : null,
       v.import_batch_id ? h('p', { class: 'notice' }, `這張傳票是從原會計系統匯入的（${v.import_source || '匯入檔案'}，${fmtTime(v.imported_at)}），保留原系統的傳票號碼。`) : null,
@@ -322,13 +327,17 @@ async function voucherDetail(id) {
       h('dl', { class: 'v-meta' },
         h('dt', {}, '日期'), h('dd', {}, `${v.voucher_date}（${v.fiscal_year} 學年度）`),
         h('dt', {}, '摘要'), h('dd', {}, v.description),
-        h('dt', {}, '收付款對象'), h('dd', {}, v.counterparty || '—')),
+        h('dt', {}, '收付款對象'), h('dd', {}, v.counterparty || '—'),
+        h('dt', {}, '附件'), h('dd', {}, v.attachments ? `${v.attachments} 張` : '—')),
       h('div', { class: 'table-wrap flat' }, h('table', { class: 'grid' },
-        h('thead', {}, h('tr', {}, ['科目', '摘要', h('span', { class: 'num' }, '借方'), h('span', { class: 'num' }, '貸方')].map((t) => h('th', {}, t)))),
-        h('tbody', {}, v.lines.map((l) => h('tr', {},
-          h('td', {}, h('span', { class: 'code' }, l.code), ' ', l.account_name), h('td', {}, l.memo || ''),
-          h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : '')))),
-        h('tfoot', {}, h('tr', {}, h('td', { colspan: 2 }, '合計'), h('td', { class: 'num' }, money(totals[0])), h('td', { class: 'num' }, money(totals[1])))))),
+        h('thead', {}, h('tr', {}, ['序號', '會計科目', '項目名稱', '客供商', '專案', h('span', { class: 'num' }, '借方金額'), h('span', { class: 'num' }, '貸方金額'), '摘要'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, v.lines.map((l, i) => h('tr', {},
+          h('td', { class: 'num muted' }, i + 1), h('td', { class: 'code' }, l.code), h('td', {}, l.account_name),
+          h('td', {}, l.party_code ? [h('span', { class: 'code' }, l.party_code), ' ', l.party_name] : ''),
+          h('td', { class: 'code' }, l.project_code || ''),
+          h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : ''),
+          h('td', {}, l.memo || '')))),
+        h('tfoot', {}, h('tr', {}, h('td', { colspan: 5 }, '合計'), h('td', { class: 'num' }, money(totals[0])), h('td', { class: 'num' }, money(totals[1])), h('td', {}))))),
       h('div', { class: 'v-actions' }, btns)),
     v.history.length ? h('h3', { class: 'sub' }, '處理歷程') : null,
     !v.history.length ? null : h('ol', { class: 'timeline' }, v.history.map((x) => h('li', {},
@@ -337,7 +346,16 @@ async function voucherDetail(id) {
 }
 
 async function voucherEditor(ctxV) {
-  state.accounts = await api('GET', `/api/orgs/${state.orgId}/accounts`);
+  const [accs, parties, projects] = await Promise.all([api('GET', `/api/orgs/${state.orgId}/accounts`),
+    api('GET', `/api/orgs/${state.orgId}/parties`), api('GET', `/api/orgs/${state.orgId}/projects`)]);
+  state.accounts = accs;
+  const activeParties = parties.filter((p) => p.is_active);
+  const pLabel = (p) => `${p.code} ${p.short_name}`;
+  const partyByLabel = new Map(activeParties.map((p) => [pLabel(p), p]));
+  const partyByCode = new Map(activeParties.map((p) => [p.code, p]));
+  const findParty = (t) => partyByLabel.get(t) || partyByCode.get(t.trim()) || null;
+  const pdl = h('datalist', { id: 'party-list' }, activeParties.map((p) => h('option', { value: pLabel(p) }, PKIND_SHORT[p.kind])));
+  const projDl = h('datalist', { id: 'proj-list' }, projects.map((p) => h('option', { value: p.code })));
   const src = ctxV.data || ctxV.copyFrom;
   const isEdit = !!ctxV.id;
   const postable = state.accounts.filter((a) => a.is_postable && a.is_active);
@@ -350,12 +368,18 @@ async function voucherEditor(ctxV) {
     voucher_type: h('select', {}, Object.entries(VTYPE).map(([k, l]) => h('option', { value: k, selected: k === (src?.voucher_type || 'transfer') }, l))),
     voucher_date: h('input', { type: 'date', value: isEdit ? src.voucher_date : today(), required: true }),
     description: h('input', { value: src?.description || '', maxlength: 300, required: true, placeholder: '例如：收 115 學年度第 1 學期學費' }),
-    counterparty: h('input', { value: src?.counterparty || '', maxlength: 100, placeholder: '選填' }),
+    counterparty: h('input', { value: src?.counterparty || '', maxlength: 100, placeholder: '選填，可從客供商清單選', list: 'party-names' }),
+    number: h('input', { value: isEdit ? (src.number || '') : '', maxlength: 30, placeholder: '空白＝核准時自動編號' }),
+    attachments: h('input', { type: 'number', min: 0, max: 999, value: src?.attachments || '', placeholder: '0', inputmode: 'numeric' }),
   };
-  const lines = (src?.lines?.length ? src.lines : [{}, {}]).map((l) => ({
-    acct: l.account_id ? postable.find((a) => a.id === l.account_id) || null : null,
-    acctText: l.account_id ? (postable.find((a) => a.id === l.account_id) ? label(postable.find((a) => a.id === l.account_id)) : `${l.code} ${l.account_name}（已停用）`) : '',
-    debit: l.debit || '', credit: l.credit || '', memo: l.memo || '' }));
+  const nameDl = h('datalist', { id: 'party-names' }, activeParties.map((p) => h('option', { value: p.full_name || p.short_name })));
+  const lines = (src?.lines?.length ? src.lines : [{}, {}]).map((l) => {
+    const acct = l.account_id ? postable.find((a) => a.id === l.account_id) || null : null;
+    const party = l.party_id ? activeParties.find((p) => p.id === l.party_id) || null : null;
+    return { acct, acctText: l.account_id ? (acct ? acct.code : `${l.code}（${l.account_name}，已停用）`) : '',
+      party, partyText: l.party_id ? (party ? pLabel(party) : `${l.party_code} ${l.party_name}（已停用）`) : '',
+      project: l.project_code || '', debit: l.debit || '', credit: l.credit || '', memo: l.memo || '' };
+  });
   const tbody = h('tbody');
   const foot = h('tfoot');
   const err = h('p', { class: 'error', hidden: true });
@@ -365,9 +389,9 @@ async function voucherEditor(ctxV) {
   }
   function drawFoot() {
     const [d, c] = totals(); const diff = d - c;
-    foot.replaceChildren(h('tr', {}, h('td', { colspan: 2 }, '合計'),
+    foot.replaceChildren(h('tr', {}, h('td', { colspan: 5 }, '合計'),
       h('td', { class: 'num' }, money(d)), h('td', { class: 'num' }, money(c)),
-      h('td', { class: 'num ' + (diff ? 'bad' : 'okc') }, diff ? `差 ${money(Math.abs(diff))}` : (d ? '平衡 ✓' : ''))));
+      h('td', { colspan: 2, class: diff ? 'bad' : 'okc' }, diff ? `借貸差 ${money(Math.abs(diff))}` : (d ? '借貸平衡 ✓' : ''))));
   }
   function moneyInput(l, key, other) {
     return h('input', { class: 'num', inputmode: 'numeric', value: l[key] ? money(parseMoney(l[key])) : '', placeholder: '0',
@@ -377,13 +401,23 @@ async function voucherEditor(ctxV) {
   }
   function draw() {
     tbody.replaceChildren(...lines.map((l, i) => {
-      const acctIn = h('input', { list: 'acct-list', value: l.acctText, placeholder: '輸入代碼或名稱搜尋', class: l.acctText && !l.acct ? 'invalid' : '',
-        oninput: (e) => { l.acctText = e.target.value; l.acct = byLabel.get(e.target.value) || byCode.get(e.target.value.trim()) || null; e.target.classList.toggle('invalid', !!e.target.value && !l.acct); },
-        onchange: (e) => { if (l.acct) { l.acctText = label(l.acct); e.target.value = l.acctText; } } });
+      const nameCell = h('td', { class: 'small acct-name' + (l.acct && NEEDS_PARTY(l.acct.code) ? ' needs' : '') }, l.acct ? l.acct.name : '');
+      const partyIn = h('input', { list: 'party-list', value: l.partyText, placeholder: l.acct && NEEDS_PARTY(l.acct.code) ? '建議填寫' : '選填', class: l.partyText && !l.party ? 'invalid' : '',
+        oninput: (e) => { l.partyText = e.target.value; l.party = findParty(e.target.value); e.target.classList.toggle('invalid', !!e.target.value && !l.party); },
+        onchange: (e) => {
+          if (l.party) { l.partyText = pLabel(l.party); e.target.value = l.partyText; if (!head.counterparty.value.trim()) head.counterparty.value = l.party.full_name || l.party.short_name; }
+        } });
+      const acctIn = h('input', { list: 'acct-list', value: l.acctText, placeholder: '代碼或名稱', class: l.acctText && !l.acct ? 'invalid' : '',
+        oninput: (e) => { l.acctText = e.target.value; l.acct = byLabel.get(e.target.value) || byCode.get(e.target.value.trim()) || null; e.target.classList.toggle('invalid', !!e.target.value && !l.acct);
+          nameCell.textContent = l.acct ? l.acct.name : ''; nameCell.classList.toggle('needs', !!l.acct && NEEDS_PARTY(l.acct.code)); partyIn.placeholder = l.acct && NEEDS_PARTY(l.acct.code) ? '建議填寫' : '選填'; },
+        onchange: (e) => { if (l.acct) { l.acctText = l.acct.code; e.target.value = l.acctText; } } });
       return h('tr', {},
-        h('td', { class: 'acct' }, acctIn),
-        h('td', {}, h('input', { value: l.memo, maxlength: 200, placeholder: '選填', oninput: (e) => { l.memo = e.target.value; } })),
+        h('td', { class: 'num muted' }, i + 1),
+        h('td', { class: 'acct' }, acctIn), nameCell,
+        h('td', {}, partyIn),
+        h('td', {}, h('input', { list: 'proj-list', value: l.project, maxlength: 30, placeholder: '選填', oninput: (e) => { l.project = e.target.value; } })),
         h('td', {}, moneyInput(l, 'debit', 'credit')), h('td', {}, moneyInput(l, 'credit', 'debit')),
+        h('td', {}, h('input', { value: l.memo, maxlength: 200, placeholder: '選填', oninput: (e) => { l.memo = e.target.value; } })),
         h('td', { class: 'center' }, lines.length > 2 ? h('button', { class: 'link', 'aria-label': '刪除這一行', onclick: () => { lines.splice(i, 1); draw(); } }, '✕') : null));
     }));
     drawFoot();
@@ -392,13 +426,16 @@ async function voucherEditor(ctxV) {
   function payload() {
     for (const [i, l] of lines.entries()) {
       if (l.acctText && !l.acct) throw new Error(`第 ${i + 1} 行：找不到「${l.acctText}」，請從清單選擇明細科目`);
+      if (l.partyText && !l.party) throw new Error(`第 ${i + 1} 行：找不到客供商「${l.partyText}」，請從清單選擇，或先到「客戶供應商」新增`);
       for (const k of ['debit', 'credit']) { const n = parseMoney(l[k]); if (!Number.isInteger(n) || n < 0) throw new Error(`第 ${i + 1} 行：金額請填整數（元）`); }
     }
-    const used = lines.filter((l) => l.acct || parseMoney(l.debit) || parseMoney(l.credit));
+    const used = lines.filter((l) => l.acct || l.party || parseMoney(l.debit) || parseMoney(l.credit));
     return {
       voucher_type: head.voucher_type.value, voucher_date: head.voucher_date.value,
       description: head.description.value.trim(), counterparty: head.counterparty.value.trim(),
-      lines: used.map((l) => ({ account_id: l.acct?.id, debit: parseMoney(l.debit), credit: parseMoney(l.credit), memo: l.memo.trim() })),
+      number: head.number.value.trim(), attachments: head.attachments.value.trim() === '' ? 0 : Number(head.attachments.value),
+      lines: used.map((l) => ({ account_id: l.acct?.id, debit: parseMoney(l.debit), credit: parseMoney(l.credit), memo: l.memo.trim(),
+        party_id: l.party?.id || null, project_code: l.project.trim() })),
     };
   }
   async function save(andSubmit) {
@@ -420,19 +457,28 @@ async function voucherEditor(ctxV) {
     h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: () => { state.voucher = isEdit ? { id: ctxV.id } : null; render(); } }, '← 取消'),
       h('h2', {}, isEdit ? '修改傳票草稿' : ctxV.copyFrom ? '新增傳票（複製）' : '新增傳票')),
     h('div', { class: 'card' },
-      h('div', { class: 'v-form' }, field('傳票種類', head.voucher_type), field('日期', head.voucher_date),
-        field('摘要', head.description, 'wide'), field('收付款對象', head.counterparty)),
-      dl,
-      h('div', { class: 'table-wrap flat' }, h('table', { class: 'grid lines' },
-        h('colgroup', {}, h('col', { style: 'width:34%' }), h('col'), h('col', { style: 'width:15%' }), h('col', { style: 'width:15%' }), h('col', { style: 'width:44px' })),
-        h('thead', {}, h('tr', {}, ['科目', '摘要', h('span', { class: 'num' }, '借方'), h('span', { class: 'num' }, '貸方'), ''].map((t) => h('th', {}, t)))),
+      h('div', { class: 'v-form v-form4' }, field('傳票種類', head.voucher_type), field('日期', head.voucher_date),
+        field('傳票號碼', head.number), field('附件張數', head.attachments),
+        field('摘要', head.description, 'wide'), field('收付款對象', head.counterparty, 'wide')),
+      dl, pdl, projDl, nameDl,
+      h('div', { class: 'table-wrap flat' }, h('table', { class: 'grid lines vlines' },
+        h('colgroup', {}, h('col', { style: 'width:40px' }), h('col', { style: 'width:110px' }), h('col', { style: 'width:130px' }), h('col', { style: 'width:190px' }),
+          h('col', { style: 'width:100px' }), h('col', { style: 'width:120px' }), h('col', { style: 'width:120px' }), h('col'), h('col', { style: 'width:36px' })),
+        h('thead', {}, h('tr', {}, ['序號', '會計科目', '項目名稱', '客供商', '專案', h('span', { class: 'num' }, '借方金額'), h('span', { class: 'num' }, '貸方金額'), '摘要', ''].map((t) => h('th', {}, t)))),
         tbody, foot)),
-      h('button', { class: 'link add-line', onclick: () => { lines.push({ acct: null, acctText: '', debit: '', credit: '', memo: '' }); draw(); } }, '＋ 加一行'),
+      h('button', { class: 'link add-line', onclick: () => { lines.push({ acct: null, acctText: '', party: null, partyText: '', project: '', debit: '', credit: '', memo: '' }); draw(); } }, '＋ 加一行'),
       err,
       h('div', { class: 'v-actions' },
         h('button', { class: 'btn', onclick: () => save(false) }, '儲存草稿'),
         h('button', { class: 'btn primary', onclick: () => save(true) }, '儲存並送審')),
-      h('p', { class: 'muted small' }, '金額以元為單位。草稿可以先存不平衡的分錄，送審時必須借貸平衡；送審後要等主管核准，核准後才會入帳並編號。')));
+      h('details', { class: 'help' }, h('summary', {}, '各欄位怎麼填？'), h('ul', {},
+        h('li', {}, h('b', {}, '傳票號碼：'), '通常留空，主管核准過帳時系統依「學年度-種類-流水號」自動編號（例如 115-支-00012）。要沿用紙本或原系統的號碼時才自己填，不能和其他傳票重複。'),
+        h('li', {}, h('b', {}, '附件張數：'), '這張傳票後面附了幾張原始憑證（發票、收據、簽呈等），方便日後查核。'),
+        h('li', {}, h('b', {}, '會計科目／項目名稱：'), '輸入科目代碼或名稱後從清單選，只能選明細科目，名稱會自動帶出。'),
+        h('li', {}, h('b', {}, '客供商：'), '這筆錢是跟哪個廠商、客戶或個人往來。應收、應付、預收、預付、保證金這類往來科目建議一定要填，之後才查得到是欠誰或誰欠學校。'),
+        h('li', {}, h('b', {}, '專案：'), '用來追蹤某個計畫或補助款（例如教育部補助計畫）的收支。可以自己取代號，之前用過的代號會出現在清單裡。'),
+        h('li', {}, h('b', {}, '借方／貸方金額：'), '每一行只能填一邊，以元為單位。整張傳票的借方合計必須等於貸方合計。'))),
+      h('p', { class: 'muted small' }, '草稿可以先存不平衡的分錄，送審時必須借貸平衡；送審後要等主管核准，核准後才會入帳。')));
 }
 
 // ---------- 報表 ----------
@@ -540,7 +586,8 @@ async function reportLedger(r) {
           h('td', { class: 'nowrap' }, e.entry_date),
           h('td', { class: 'code' }, h('button', { class: 'link', onclick: () => goV(e.voucher_id) }, e.number)),
           multi ? h('td', { class: 'nowrap' }, `${e.code} ${e.account_name}`) : null,
-          h('td', {}, e.memo && e.memo !== e.description ? `${e.description}－${e.memo}` : e.description),
+          h('td', {}, e.memo && e.memo !== e.description ? `${e.description}－${e.memo}` : e.description,
+            e.party_name || e.project_code ? h('div', { class: 'muted small' }, [e.party_name ? `客供商：${e.party_code} ${e.party_name}` : null, e.project_code ? `專案：${e.project_code}` : null].filter(Boolean).join('　')) : null),
           h('td', { class: 'num' }, e.debit ? money(e.debit) : ''), h('td', { class: 'num' }, e.credit ? money(e.credit) : ''),
           h('td', { class: 'num' }, balText(e.balance))))),
       h('tfoot', {}, h('tr', {}, h('td', { colspan: multi ? 4 : 3 }, `本期合計（${d.entries.length} 筆）`),
@@ -1020,6 +1067,218 @@ async function coaResult(st) {
 }
 
 const rocDateText = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${y - 1911}/${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}`; };
+
+// ---------- 客戶供應商對照表 ----------
+const PKIND_SHORT = { customer: '客戶', vendor: '供應商', both: '客戶兼供應商', other: '其他' };
+const PGROUPS = [['basic', '基本資料'], ['contact', '聯絡方式'], ['addr', '地址'], ['other', '其他']];
+
+async function viewParties() {
+  if (state.pimp) return partyImportView(state.pimp);
+  if (state.party) return partyEditor(state.party);
+  const { KINDS } = await import('./party-fields.js');
+  const list = await api('GET', `/api/orgs/${state.orgId}/parties`);
+  const canWrite = CAN.party.includes(state.role);
+  const f = state.pfilter ||= { q: '', kind: '', inactive: false };
+  const host = h('div', { class: 'table-wrap' });
+  const count = h('span', { class: 'muted' });
+  function draw() {
+    const q = f.q.toLowerCase();
+    const rows = list.filter((p) => (f.inactive || p.is_active) && (!f.kind || p.kind === f.kind)
+      && (!q || [p.code, p.short_name, p.full_name, p.tax_id, p.contact, p.phone, p.mobile].some((x) => x && String(x).toLowerCase().includes(q))));
+    count.textContent = `共 ${money(list.filter((p) => p.is_active).length)} 筆啟用中${q || f.kind ? `，符合 ${money(rows.length)} 筆` : ''}`;
+    const shown = rows.slice(0, 500);
+    host.replaceChildren(h('table', { class: 'grid' + (canWrite ? ' click' : '') },
+      h('thead', {}, h('tr', {}, ['代號', '簡稱', '類別', '統一編號', '聯絡人', '電話', '行動電話', '狀態'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, shown.map((p) => h('tr', { class: p.is_active ? '' : 'inactive', tabindex: canWrite ? 0 : null,
+        onclick: canWrite ? () => { state.party = { id: p.id, data: p }; render(); } : null },
+        h('td', { class: 'code' }, p.code),
+        h('td', {}, p.short_name, p.full_name && p.full_name !== p.short_name ? h('div', { class: 'desc' }, p.full_name) : null),
+        h('td', { class: 'nowrap' }, PKIND_SHORT[p.kind]), h('td', { class: 'code' }, p.tax_id || ''),
+        h('td', {}, p.contact || ''), h('td', { class: 'nowrap' }, p.phone || ''), h('td', { class: 'nowrap' }, p.mobile || ''),
+        h('td', {}, p.is_active ? '' : h('span', { class: 'pill off' }, '已停用')))))));
+    if (!rows.length) host.append(h('p', { class: 'muted pad' }, list.length ? '沒有符合的客戶供應商' : '還沒有任何客戶供應商，可以按「新增」或「匯入 Excel」。'));
+    if (rows.length > shown.length) host.append(h('p', { class: 'muted small pad' }, `只顯示前 500 筆，請用搜尋縮小範圍。`));
+  }
+  const exportBtn = h('button', { class: 'btn ghost', onclick: async () => {
+    const [{ writeXlsx }, { templateSheets }] = await Promise.all([import('./xlsx-write.js'), import('./party-import.js')]);
+    saveFile(writeXlsx(templateSheets(list, { school: orgName() })), `客戶供應商對照表_${safeName(orgName()) || '學校'}_${rocStamp()}.xlsx`);
+  } }, '⤓ 匯出 Excel');
+  draw();
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('h2', {}, '客戶供應商對照表'), count, h('div', { class: 'spacer' }),
+      canWrite ? h('button', { class: 'btn', onclick: () => { state.pimp = {}; render(); } }, '⤓ 匯入 Excel') : null,
+      canWrite ? h('button', { class: 'btn primary', onclick: () => { state.party = { id: null }; render(); } }, '＋ 新增') : null),
+    h('div', { class: 'toolbar' },
+      h('input', { type: 'search', placeholder: '搜尋代號、名稱、統編、聯絡人、電話', value: f.q, oninput: (e) => { f.q = e.target.value.trim(); draw(); } }),
+      h('select', { class: 'plain', onchange: (e) => { f.kind = e.target.value; draw(); } }, h('option', { value: '' }, '全部類別'),
+        Object.entries(PKIND_SHORT).map(([k, l]) => h('option', { value: k, selected: f.kind === k }, l))),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: f.inactive, onchange: (e) => { f.inactive = e.target.checked; draw(); } }), h('span', {}, '顯示已停用')),
+      h('div', { class: 'spacer' }), exportBtn),
+    host,
+    h('p', { class: 'muted small' }, `客戶供應商建立後代號不能修改，也不能刪除；不再往來的請停用。類別：${Object.values(KINDS).join('、')}。`));
+}
+
+async function partyEditor(ctxP) {
+  const [{ FIELDS, KINDS, INVOICE_METHODS }, list] = await Promise.all([import('./party-fields.js'), api('GET', `/api/orgs/${state.orgId}/parties`)]);
+  const p = ctxP.id ? (list.find((x) => x.id === ctxP.id) || ctxP.data) : { kind: 'vendor', is_active: 1 };
+  const isEdit = !!ctxP.id;
+  const inputs = {};
+  const dlParties = h('datalist', { id: 'party-billto' }, list.filter((x) => x.is_active && x.id !== p.id).map((x) => h('option', { value: x.code }, x.short_name)));
+  const dlMethods = h('datalist', { id: 'party-methods' }, INVOICE_METHODS.map((m) => h('option', { value: m })));
+  const fieldEl = (f) => {
+    let el;
+    if (f.type === 'kind') el = h('select', {}, Object.entries(KINDS).map(([k, l]) => h('option', { value: k, selected: p.kind === k }, l)));
+    else if (f.key === 'code' && isEdit) el = h('input', { value: p.code, disabled: true });
+    else el = h('input', { value: p[f.key] ?? '', maxlength: f.type === 'num' ? null : f.max, inputmode: f.type === 'num' || f.type === 'zip' || f.type === 'taxid' ? 'decimal' : null,
+      type: f.type === 'email' ? 'email' : 'text', list: f.key === 'bill_to' ? 'party-billto' : f.key === 'invoice_method' ? 'party-methods' : null,
+      placeholder: f.key === 'code' ? '例如 22638308 或 A1001' : f.key === 'short_name' ? '輸入傳票時顯示的名稱' : '' });
+    inputs[f.key] = el;
+    const wide = /addr|full_name|note|email/.test(f.key);
+    return h('label', { class: 'field' + (wide ? ' wide2' : '') }, h('span', {}, f.label, f.required ? h('b', { class: 'bad' }, ' *') : null), el,
+      f.key === 'code' && isEdit ? h('small', { class: 'muted' }, '代號建立後不能修改') : f.hint ? h('small', { class: 'muted' }, f.hint) : null);
+  };
+  const active = h('input', { type: 'checkbox', checked: !!p.is_active });
+  const err = h('p', { class: 'error', hidden: true });
+  const back = () => { state.party = null; render(); };
+  async function save() {
+    err.hidden = true;
+    const body = Object.fromEntries(Object.entries(inputs).filter(([, el]) => !el.disabled).map(([k, el]) => [k, el.value.trim()]));
+    if (isEdit) body.is_active = active.checked;
+    try {
+      const r = isEdit ? await api('PATCH', `/api/orgs/${state.orgId}/parties/${p.id}`, body) : await api('POST', `/api/orgs/${state.orgId}/parties`, body);
+      toast(`已儲存 ${r.code} ${r.short_name}${r.warnings?.length ? '（提醒：' + r.warnings.join('；') + '）' : ''}`, !!r.warnings?.length);
+      back();
+    } catch (e) { err.textContent = e.message; err.hidden = false; }
+  }
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: back }, '← 客戶供應商列表'),
+      h('h2', {}, isEdit ? `修改 ${p.code} ${p.short_name}` : '新增客戶供應商')),
+    dlParties, dlMethods,
+    ...PGROUPS.map(([g, title]) => h('div', { class: 'card party-group' }, h('h3', { class: 'sub' }, title),
+      h('div', { class: 'party-form' }, FIELDS.filter((f) => f.group === g).map(fieldEl)))),
+    isEdit ? h('label', { class: 'field check' }, active, h('span', {}, '啟用中（不再往來的請取消勾選；處理中的傳票有用到時不能停用）')) : null,
+    err,
+    h('div', { class: 'v-actions sticky-actions' }, h('button', { class: 'btn ghost', onclick: back }, '取消'), h('button', { class: 'btn primary', onclick: save }, '儲存')));
+}
+
+// 匯入客戶供應商（Excel）
+async function downloadPartyReport(rep, meta) {
+  const [{ writeXlsx }, { partyReportSheets }] = await Promise.all([import('./xlsx-write.js'), import('./party-import.js')]);
+  saveFile(writeXlsx(partyReportSheets(rep, { school: orgName(), ...meta })), `${safeName(meta.source) || '客戶供應商'}_匯入報告_${rocStamp()}.xlsx`);
+}
+const PSTATUS = { create: ['新增', 'ok'], exists: ['已有，略過', ''], dup: ['重複，略過', ''], skip: ['不匯入', 'off'] };
+
+async function partyImportView(st) {
+  const back = () => { state.pimp = null; render(); };
+  const base = `/api/orgs/${state.orgId}/parties`;
+  const btnBusy = (label, fn, cls = 'btn') => { const b = h('button', { class: cls, onclick: async () => {
+    b.disabled = true; b.classList.add('busy');
+    try { await fn(); } catch (e) { toast(e.message || '失敗', true); } finally { b.disabled = false; b.classList.remove('busy'); }
+  } }, label); return b; };
+  const kpi = (n, l, sub) => h('div', { class: 'kpi' }, h('b', {}, n), h('span', {}, l), sub ? h('small', { class: 'muted' }, sub) : null);
+  const issueTbl = (issues, levelText) => h('div', { class: 'table-wrap issues-wrap' }, h('table', { class: 'grid issues' },
+    h('thead', {}, h('tr', {}, ['處理結果', '問題類別', 'Excel 列', '代號', '問題說明', '備註（處理建議）'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, issues.slice(0, ISSUE_PREVIEW).map((x) => h('tr', {},
+      h('td', { class: 'nowrap' }, h('span', { class: 'pill ' + (x.level === 'skip' ? (/重複/.test(levelText(x)) ? '' : 'off') : 'warn') }, levelText(x))),
+      h('td', { class: 'nowrap' }, x.category), h('td', { class: 'num' }, x.row ? `第 ${x.row} 列` : ''),
+      h('td', { class: 'small' }, h('span', { class: 'code' }, x.code || ''), x.name ? h('div', { class: 'muted' }, x.name) : null),
+      h('td', { class: 'small' }, x.detail), h('td', { class: 'small muted' }, x.hint))))),
+    issues.length > ISSUE_PREVIEW ? h('p', { class: 'muted small pad' }, `只顯示前 ${ISSUE_PREVIEW} 筆，共 ${money(issues.length)} 筆，完整內容請匯出 Excel。`) : null);
+  const { levelText } = await import('./party-import.js');
+
+  // 匯入完成
+  if (st.result) {
+    const r = st.result;
+    return h('section', {},
+      h('div', { class: 'page-head' }, h('h2', {}, r.failed ? '匯入完成（部分資料未匯入）' : '匯入完成')),
+      h('div', { class: 'card result' }, h('div', { class: 'big-ok' }, '✓'),
+        h('ul', {},
+          h('li', {}, `新增 ${money(r.created)} 筆客戶供應商`),
+          r.exists ? h('li', {}, `${money(r.exists)} 筆新系統已經有了，略過`) : null,
+          r.dup ? h('li', {}, `${money(r.dup)} 筆在檔案裡重複，略過`) : null,
+          r.failed ? h('li', { class: 'bad' }, `${money(r.failed)} 筆有問題，沒有匯入`) : null,
+          r.warn ? h('li', {}, `${money(r.warn)} 個欄位需要補正（資料已匯入）`) : null),
+        h('div', { class: 'v-actions' },
+          btnBusy('⤓ 匯出匯入報告（Excel）', () => downloadPartyReport(r, { source: st.fileName, status: `已匯入（${fmtTime(new Date().toISOString())}）` })),
+          h('button', { class: 'btn primary', onclick: back }, '看客戶供應商列表'))),
+      r.issues.length ? [h('h3', { class: 'sub' }, '問題清單'), issueTbl(r.issues, levelText)] : null);
+  }
+
+  // 預覽
+  if (st.plan) {
+    const pl = st.plan; const c = pl.counts;
+    const replan = async (kind) => { st.kind = kind; st.plan = await api('POST', `${base}/import/plan`, { rows: st.rows, default_kind: kind }); render(); };
+    const kindSel = h('select', { class: 'plain', onchange: (e) => replan(e.target.value).catch((x) => toast(x.message, true)) },
+      Object.entries(PKIND_SHORT).map(([k, l]) => h('option', { value: k, selected: k === pl.default_kind }, l)));
+    const meta = { source: st.fileName, status: '匯入前預覽（尚未匯入）' };
+    const go = () => dialog('確認匯入客戶供應商', [{ name: '_n', type: 'static', label: '內容',
+      value: `會新增 ${money(c.create)} 筆。${c.exists ? `新系統已經有的 ${money(c.exists)} 筆會略過。` : ''}${c.dup ? `檔案裡重複的 ${money(c.dup)} 筆會略過。` : ''}${c.failed ? `有問題的 ${money(c.failed)} 筆不匯入。` : ''}完成後可以匯出匯入報告。` }],
+    async () => { st.result = await api('POST', `${base}/import/commit`, { rows: st.rows, default_kind: pl.default_kind, source_name: st.fileName }); toast(`已新增 ${money(st.result.created)} 筆`); render(); },
+    `匯入 ${money(c.create)} 筆`);
+    return h('section', {},
+      h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: () => { state.pimp = {}; render(); } }, '← 重新選擇檔案'), h('h2', {}, '匯入預覽'), h('span', { class: 'muted' }, `${st.fileName}（工作表「${st.sheet}」）`)),
+      h('div', { class: 'kpis' },
+        kpi(money(c.total), '筆資料'), kpi(money(c.create), '筆會新增', c.warn ? `其中 ${money(c.warn)} 個欄位需要補正` : null),
+        kpi(money(c.exists + c.dup), '筆重複，略過', `新系統已有 ${money(c.exists)}、檔案裡重複 ${money(c.dup)}`),
+        kpi(money(c.failed), '筆有問題，不匯入')),
+      h('div', { class: 'card import-opts' }, h('label', { class: 'field' }, h('span', {}, '檔案沒有填「類別」的，一律設為'), kindSel,
+        h('small', { class: 'muted' }, '原系統的對照表沒有類別欄。之後可以在列表裡個別修改'))),
+      pl.issues.length ? [h('div', { class: 'page-head report-head' }, h('h3', { class: 'sub' }, `匯入錯誤報告（${money(pl.issues.length)} 筆）`),
+        btnBusy('⤓ 匯出匯入報告（Excel）', () => downloadPartyReport(pl, meta))), issueTbl(pl.issues, levelText)] : null,
+      h('h3', { class: 'sub' }, '逐列結果'),
+      h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+        h('thead', {}, h('tr', {}, ['Excel 列', '代號', '名稱', '結果', '說明'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, pl.rows.slice(0, 300).map((r) => h('tr', { class: r.status === 'skip' ? 'err' : '' },
+          h('td', { class: 'num' }, r.row), h('td', { class: 'code' }, r.code), h('td', {}, r.name),
+          h('td', { class: 'nowrap' }, h('span', { class: 'pill ' + PSTATUS[r.status][1] }, PSTATUS[r.status][0])),
+          h('td', { class: 'small muted' }, r.note))))),
+        pl.rows.length > 300 ? h('p', { class: 'muted small pad' }, `只顯示前 300 列，共 ${money(pl.rows.length)} 列，完整內容請匯出報告。`) : null),
+      h('div', { class: 'v-actions sticky-actions' }, h('button', { class: 'btn ghost', onclick: back }, '取消'),
+        h('button', { class: 'btn primary', disabled: !c.create, onclick: go }, c.create ? `匯入 ${money(c.create)} 筆` : '沒有可以匯入的資料')));
+  }
+
+  // 選擇檔案
+  const hist = await api('GET', `${base}/imports`);
+  const status = h('p', { class: 'muted', hidden: true });
+  const input = h('input', { type: 'file', accept: '.xlsx', hidden: true, onchange: (e) => e.target.files[0] && readFile(e.target.files[0]) });
+  async function readFile(file) {
+    status.hidden = false; status.className = 'muted'; status.textContent = `正在讀取 ${file.name}…`;
+    try {
+      const [{ readXlsx }, { parsePartySheets }] = await Promise.all([import('./xlsx.js'), import('./party-import.js')]);
+      const parsed = parsePartySheets(await readXlsx(await file.arrayBuffer()));
+      if (!parsed.rows.length) throw new Error(parsed.problems[0]);
+      const plan = await api('POST', `${base}/import/plan`, { rows: parsed.rows, default_kind: 'both' });
+      Object.assign(st, { fileName: file.name, sheet: parsed.sheet, rows: parsed.rows, plan });
+      render();
+    } catch (e) { status.className = 'error'; status.textContent = e.message; }
+  }
+  const drop = h('div', { class: 'drop', tabindex: 0, onclick: () => input.click(), onkeydown: (e) => { if (e.key === 'Enter') input.click(); },
+    ondragover: (e) => { e.preventDefault(); drop.classList.add('over'); }, ondragleave: () => drop.classList.remove('over'),
+    ondrop: (e) => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) readFile(f); } },
+  h('div', { class: 'drop-icon' }, '⤓'), h('b', {}, '把客戶供應商對照表 Excel 拖到這裡'), h('span', { class: 'muted' }, '或點一下選擇檔案（.xlsx）'), input);
+  return h('section', {},
+    h('div', { class: 'page-head' }, h('button', { class: 'link back', onclick: back }, '← 客戶供應商列表'), h('h2', {}, '匯入客戶供應商')),
+    h('div', { class: 'card import-intro' },
+      h('ol', {},
+        h('li', {}, '可以直接匯入原會計系統匯出的「客戶供應商對照表」，也可以下載範本自己填'),
+        h('li', {}, h('b', {}, '重複的會跳過：'), '新系統已經有的代號不會被修改；同一個代號在檔案裡出現兩次，只匯入第一筆'),
+        h('li', {}, h('b', {}, '匯入錯誤報告：'), '沒有代號、沒有名稱的不匯入；個別欄位格式錯誤的照樣匯入但該欄留空。全部整理成報告，可以匯出 Excel')),
+      h('div', { class: 'toolbar' }, btnBusy('⤓ 下載範本（Excel）', async () => {
+        const [{ writeXlsx }, { templateSheets }] = await Promise.all([import('./xlsx-write.js'), import('./party-import.js')]);
+        saveFile(writeXlsx(templateSheets([], { school: orgName() })), '客戶供應商匯入範本.xlsx');
+      })),
+      drop, status),
+    hist.length ? [h('h3', { class: 'sub' }, '匯入紀錄'), h('div', { class: 'table-wrap' }, h('table', { class: 'grid' },
+      h('thead', {}, h('tr', {}, ['匯入時間', '檔案', h('span', { class: 'num' }, '新增'), h('span', { class: 'num' }, '略過'), h('span', { class: 'num' }, '未匯入'), ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, hist.map((b) => h('tr', {},
+        h('td', { class: 'nowrap' }, fmtTime(b.created_at), h('div', { class: 'muted small' }, b.created_by_email.split('@')[0])),
+        h('td', {}, b.source_name || '—'), h('td', { class: 'num' }, money(b.result.created)),
+        h('td', { class: 'num' }, money((b.result.exists || 0) + (b.result.dup || 0))), h('td', { class: 'num' }, money(b.result.failed || 0)),
+        h('td', { class: 'actions' }, btnBusy('⤓ 匯入報告', async () => {
+          const rep = await api('GET', `${base}/imports/${b.id}/report`);
+          await downloadPartyReport(rep, { source: rep.source_name, status: `已匯入（${fmtTime(rep.created_at)}）` });
+        }, 'link')))))))] : null);
+}
 
 // ---------- 成員 ----------
 async function viewMembers() {

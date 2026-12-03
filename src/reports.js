@@ -120,8 +120,10 @@ export async function ledger(db, org, url) {
     `SELECT COALESCE(SUM(debit - credit), 0) AS b FROM gl_entries WHERE org_id = ?1 AND ${scope} AND entry_date < ?4 ${yearCond}`
   ).bind(...[org.id, acc.id, like, from, ...(yearCond ? [fy] : [])]).first();
   const entries = (await db.prepare(
-    `SELECT g.entry_date, g.debit, g.credit, v.id AS voucher_id, v.number, v.description, v.status, l.memo, a.code, a.name AS account_name
+    `SELECT g.entry_date, g.debit, g.credit, v.id AS voucher_id, v.number, v.description, v.status, l.memo, a.code, a.name AS account_name,
+            l.project_code, p.code AS party_code, p.short_name AS party_name
      FROM gl_entries g JOIN vouchers v ON v.id = g.voucher_id JOIN voucher_lines l ON l.id = g.voucher_line_id JOIN accounts a ON a.id = g.account_id
+     LEFT JOIN parties p ON p.id = l.party_id
      WHERE g.org_id = ?1 AND g.${scope} AND g.entry_date BETWEEN ?4 AND ?5
      ORDER BY g.entry_date, g.id LIMIT ${MAX_LEDGER_LINES + 1}`
   ).bind(org.id, acc.id, like, from, to).all()).results;
@@ -137,8 +139,8 @@ export async function journal(db, org, url) {
   const { from, to } = range(url, org, { sameYear: false });
   const rows = (await db.prepare(
     `SELECT v.id, v.number, v.voucher_type, v.voucher_date, v.description, v.counterparty, v.status, v.reversal_of_id,
-            l.line_no, a.code, a.name AS account_name, l.debit, l.credit, l.memo
-     FROM vouchers v JOIN voucher_lines l ON l.voucher_id = v.id JOIN accounts a ON a.id = l.account_id
+            l.line_no, a.code, a.name AS account_name, l.debit, l.credit, l.memo, l.project_code, p.short_name AS party_name
+     FROM vouchers v JOIN voucher_lines l ON l.voucher_id = v.id JOIN accounts a ON a.id = l.account_id LEFT JOIN parties p ON p.id = l.party_id
      WHERE v.org_id = ? AND v.status IN ('posted','reversed') AND v.voucher_date BETWEEN ? AND ?
      ORDER BY v.voucher_date, v.posted_at, v.number, l.line_no LIMIT ${MAX_JOURNAL_LINES + 1}`
   ).bind(org.id, from, to).all()).results;
@@ -151,7 +153,7 @@ export async function journal(db, org, url) {
         counterparty: r.counterparty, status: r.status, reversal_of_id: r.reversal_of_id, lines: [] };
       vouchers.push(idx[r.id]);
     }
-    idx[r.id].lines.push({ code: r.code, account_name: r.account_name, debit: r.debit, credit: r.credit, memo: r.memo });
+    idx[r.id].lines.push({ code: r.code, account_name: r.account_name, debit: r.debit, credit: r.credit, memo: r.memo, party_name: r.party_name, project_code: r.project_code });
     debit += r.debit; credit += r.credit;
   }
   return { from, to, vouchers, debit, credit };

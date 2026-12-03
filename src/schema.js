@@ -333,6 +333,100 @@ ALTER TABLE import_batches ADD COLUMN report_json TEXT;
 ALTER TABLE import_batches ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'gl';
 `,
   },
+  {
+    name: '0006_parties_voucher_fields',
+    sql: String.raw`
+-- 客戶供應商對照表，以及傳票的新欄位：
+--   傳票表頭：指定傳票號碼（空白＝核准時自動編號，寫在原本的 number 欄）、附件張數
+--   傳票分錄：客戶供應商、專案代號
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE party_imports (
+  id           TEXT PRIMARY KEY,
+  org_id       TEXT NOT NULL REFERENCES orgs(id),
+  source_name  TEXT,
+  result_json  TEXT,
+  report_json  TEXT,
+  created_by   TEXT NOT NULL REFERENCES users(id),
+  created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX idx_party_imports_org ON party_imports(org_id, created_at);
+
+CREATE TABLE parties (
+  id             TEXT PRIMARY KEY,
+  org_id         TEXT NOT NULL REFERENCES orgs(id),
+  code           TEXT NOT NULL,                 -- 客戶供應商代號（建立後不能改）
+  kind           TEXT NOT NULL DEFAULT 'both' CHECK (kind IN ('customer','vendor','both','other')),
+  short_name     TEXT NOT NULL,                 -- 簡稱
+  full_name      TEXT,                          -- 全稱
+  bill_to        TEXT,                          -- 請款客戶（另一筆的代號）
+  industry       TEXT,                          -- 行業別
+  invoice_method TEXT,                          -- 開立方式
+  their_ref      TEXT,                          -- 對方廠商編號
+  tax_id         TEXT,                          -- 統一編號
+  tax_reg_no     TEXT,                          -- 稅籍編號
+  owner          TEXT,                          -- 負責人
+  email          TEXT,
+  contact        TEXT,                          -- 聯絡人
+  title          TEXT,                          -- 職稱
+  phone          TEXT,                          -- 電話（聯絡地址）
+  mobile         TEXT,
+  fax            TEXT,
+  pager          TEXT,
+  contact_zip    TEXT,
+  contact_addr   TEXT,
+  lng            REAL,
+  lat            REAL,
+  ship_zip       TEXT,
+  ship_addr      TEXT,
+  ship_phone     TEXT,
+  invoice_zip    TEXT,
+  invoice_addr   TEXT,
+  invoice_phone  TEXT,
+  note           TEXT,
+  is_active      INTEGER NOT NULL DEFAULT 1,
+  import_id      TEXT REFERENCES party_imports(id),
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE (org_id, code)
+);
+CREATE INDEX idx_parties_org_tax ON parties(org_id, tax_id);
+
+-- 客戶供應商不能刪除，只能停用（傳票的歷史必須保留）；代號不能改
+CREATE TRIGGER parties_no_delete BEFORE DELETE ON parties
+BEGIN SELECT RAISE(ABORT, 'parties cannot be deleted; deactivate instead'); END;
+CREATE TRIGGER parties_code_locked BEFORE UPDATE OF code, org_id ON parties
+WHEN NEW.code IS NOT OLD.code OR NEW.org_id IS NOT OLD.org_id
+BEGIN SELECT RAISE(ABORT, 'party code cannot be changed'); END;
+
+ALTER TABLE vouchers ADD COLUMN attachments INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE voucher_lines ADD COLUMN party_id TEXT REFERENCES parties(id);
+ALTER TABLE voucher_lines ADD COLUMN project_code TEXT;
+CREATE INDEX idx_lines_party ON voucher_lines(party_id);
+CREATE INDEX idx_lines_project ON voucher_lines(org_id, project_code);
+
+-- 分錄的客戶供應商也必須是同一所學校的
+CREATE TRIGGER lines_party_same_org BEFORE INSERT ON voucher_lines
+WHEN NEW.party_id IS NOT NULL AND (SELECT org_id FROM parties WHERE id = NEW.party_id) IS NOT NEW.org_id
+BEGIN SELECT RAISE(ABORT, 'line party must belong to the same org'); END;
+
+-- 已過帳傳票的鎖定加上新的「附件張數」欄位
+DROP TRIGGER vouchers_posted_locked;
+CREATE TRIGGER vouchers_posted_locked BEFORE UPDATE ON vouchers
+WHEN OLD.status IN ('posted','reversed') AND (
+     NEW.org_id IS NOT OLD.org_id OR NEW.voucher_type IS NOT OLD.voucher_type
+  OR NEW.voucher_date IS NOT OLD.voucher_date OR NEW.fiscal_year IS NOT OLD.fiscal_year
+  OR NEW.number IS NOT OLD.number OR NEW.description IS NOT OLD.description
+  OR NEW.counterparty IS NOT OLD.counterparty OR NEW.total IS NOT OLD.total
+  OR NEW.attachments IS NOT OLD.attachments
+  OR NEW.reversal_of_id IS NOT OLD.reversal_of_id OR NEW.created_by IS NOT OLD.created_by
+  OR NEW.posted_by IS NOT OLD.posted_by OR NEW.posted_at IS NOT OLD.posted_at
+  OR NOT (NEW.status = OLD.status AND NEW.reversed_by_id IS OLD.reversed_by_id
+          OR OLD.status = 'posted' AND NEW.status = 'reversed' AND OLD.reversed_by_id IS NULL AND NEW.reversed_by_id IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'posted vouchers are immutable; reverse instead'); END;
+`,
+  },
 ];
 
 // 把一份 SQL 切成單一敘述。觸發器的 BEGIN…END 都寫在同一行，所以用「行尾分號」切開即可。

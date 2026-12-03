@@ -229,3 +229,19 @@ label.mini.grow { flex: 1; min-width: 240px; }
 .big-ok { width: 46px; height: 46px; border-radius: 50%; background: var(--ok-soft); color: var(--ok); display: grid; place-items: center; font-size: 24px; font-weight: 700; }
 .notice.ok { background: var(--ok-soft); color: var(--ok); }
 @media print { .drop, .sticky-actions { display: none; } }
+
+/* 傳票表頭四欄、分錄多欄 */
+.v-form.v-form4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.v-form.v-form4 .wide { grid-column: span 2; }
+.grid.vlines { min-width: 1020px; table-layout: fixed; }
+.acct-name { color: var(--muted); }
+.acct-name.needs::after { content: '（往來科目）'; color: var(--warn); font-size: 11.5px; }
+@media (max-width: 720px) { .v-form.v-form4 { grid-template-columns: 1fr 1fr; } }
+
+/* 客戶供應商 */
+select.plain { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.party-group { margin-bottom: 14px; }
+.party-group h3.sub { margin-top: 0; }
+.party-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+.party-form .wide2 { grid-column: span 2; }
+@media (max-width: 720px) { .party-form .wide2 { grid-column: auto; } }

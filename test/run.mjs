@@ -9,6 +9,7 @@ import { readXlsx } from '../public/xlsx.js';
 import { parseLedger, finalize, classify, reportSheets } from '../public/gl-import.js';
 import { writeXlsx } from '../public/xlsx-write.js';
 import { templateSheets, parseCoaSheets, coaReportSheets, TEMPLATE_COLUMNS } from '../public/coa-import.js';
+import { parsePartySheets, partyReportSheets, templateSheets as partyTemplateSheets } from '../public/party-import.js';
 
 const PROJECT = 'test-project';
 const { privateKey, publicKey } = await crypto.subtle.generateKey(
@@ -175,7 +176,7 @@ const p2 = await call('POST', `${V}/${myOwn.data.id}/post`, apprT, {});
 check('同類傳票連號', p2.data.number === '115-收-00002', p2.data);
 const pay = await call('POST', V, cashT, { voucher_type: 'payment', voucher_date: '2027-07-31', description: '付水電費',
   lines: [{ account_id: C['1101'].id, debit: 3000 }, { account_id: C['2104'].id, credit: 3000 }] });
-check('支出傳票沒貸記現金會提醒', pay.data.warnings.length === 1);
+check('支出傳票沒貸記現金會提醒', pay.data.warnings.some((w) => w.startsWith('支出傳票')));
 await call('POST', `${V}/${pay.data.id}/submit`, cashT, {});
 check('不同種類各自編號（2027/7 仍是 115 學年度）', (await call('POST', `${V}/${pay.data.id}/post`, apprT, {})).data.number === '115-支-00001');
 
@@ -607,6 +608,101 @@ console.log('用 Excel 匯入會計科目');
   const ec = await call('POST', `${EP}/commit`, eT, { rows: er, source_name: 'x.xlsx' });
   const EA = Object.fromEntries((await call('GET', `/api/orgs/${eo.data.org.id}/accounts`, eT)).data.map((a) => [a.code, a]));
   check('空白科目表：科目和補建的上層都建立了', ec.status === 201 && ec.data.auto_parents === 5 && ec.data.accounts_from_file === 3 && EA['1'].name === '資產類' && EA['1'].level === 1 && EA['1102101'].parent_id === EA['1102'].id && EA['410101'].category === 'revenue' && EA['410101'].normal_balance === 'credit', ec.data);
+}
+
+// ---------- 客戶供應商對照表、傳票新欄位 ----------
+{
+  console.log('客戶供應商對照表');
+  const ab = (u8) => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  const P = `/api/orgs/${org}/parties`;
+  check('檢視者可以看客戶供應商', (await call('GET', P, viewT)).status === 200);
+  check('檢視者不能新增客戶供應商', (await call('POST', P, viewT, { code: 'X1', short_name: 'x' })).status === 403);
+  check('出納不能新增客戶供應商', (await call('POST', P, cashT, { code: 'X1', short_name: 'x' })).status === 403);
+  const v1 = await call('POST', P, accT, { code: '22638308', short_name: '才興國際', full_name: '才興國際企業股份有限公司', kind: 'vendor', tax_id: '22638308', contact_zip: '104', contact_addr: '台北市中山區新生北路3段46號1樓', lng: '121.52', lat: '25.06' });
+  check('會計新增客戶供應商', v1.status === 201 && v1.data.kind === 'vendor' && v1.data.lng === 121.52 && !v1.data.warnings.length, v1.data);
+  check('代號重複 → 409', (await call('POST', P, accT, { code: '22638308', short_name: '重複' })).status === 409);
+  check('統一編號不是 8 位數被擋', (await call('POST', P, accT, { code: 'B2', short_name: 'x', tax_id: '1234' })).status === 400);
+  check('代號有空白以外的怪字元被擋', (await call('POST', P, accT, { code: '中文代號', short_name: 'x' })).status === 400);
+  const v2 = await call('POST', P, accT, { code: 'B3', short_name: '檢查碼錯', tax_id: '12345678' });
+  check('統一編號檢查碼錯誤只提醒、不擋', v2.status === 201 && v2.data.warnings.length === 1, v2.data);
+  check('請款客戶要是已存在的代號', (await call('POST', P, accT, { code: 'B4', short_name: 'x', bill_to: 'NOPE' })).status === 400);
+  check('不能改代號', (await call('PATCH', `${P}/${v1.data.id}`, accT, { code: 'ZZ' })).status === 400);
+  check('B 校看不到 A 校客戶供應商', (await call('GET', `/api/orgs/${other}/parties`, adminT)).status === 403);
+
+  console.log('傳票：序號、客供商、專案、指定號碼、附件');
+  const vend = v1.data;
+  const pay = { voucher_type: 'payment', voucher_date: '2026-09-10', description: '付才興國際設備款', attachments: 2, number: 'P-0001',
+    lines: [{ account_id: C['2103'].id, debit: 3000, party_id: vend.id, project_code: 'MOE115' }, { account_id: C['1101'].id, credit: 3000 }] };
+  const d1 = await call('POST', V, cashT, pay);
+  check('傳票可以記客供商、專案、附件張數、指定號碼', d1.status === 201 && d1.data.number === 'P-0001' && d1.data.attachments === 2
+    && d1.data.lines[0].party_code === '22638308' && d1.data.lines[0].project_code === 'MOE115' && !d1.data.warnings.some((w) => w.includes('往來科目')), d1.data);
+  check('指定號碼不能重複', (await call('POST', V, cashT, pay)).status === 409);
+  check('不能用自動編號的格式', (await call('POST', V, cashT, { ...pay, number: '115-支-00001' })).status === 400);
+  const noParty = await call('POST', V, cashT, { ...pay, number: '', lines: [{ account_id: C['2103'].id, debit: 100 }, { account_id: C['1101'].id, credit: 100 }] });
+  check('往來科目沒填客供商會提醒（不擋）', noParty.status === 201 && noParty.data.number === null && noParty.data.warnings.some((w) => w.includes('第 1 行')), noParty.data.warnings);
+  const otherParty = (await call('POST', `/api/orgs/${other}/parties`, sa, { code: 'O1', short_name: '別校廠商' })).data;
+  check('B 校的客供商不能用在 A 校傳票', (await call('POST', V, cashT, { ...pay, number: '', lines: [{ ...pay.lines[0], party_id: otherParty.id }, pay.lines[1]] })).status === 400);
+  check('處理中的傳票用到時不能停用客供商', (await call('PATCH', `${P}/${vend.id}`, accT, { is_active: false })).status === 400);
+  const seqBefore = (await env.DB.prepare('SELECT COALESCE(SUM(last_no),0) n FROM voucher_sequences WHERE org_id = ?').bind(org).first()).n;
+  await call('POST', `${V}/${d1.data.id}/submit`, cashT, {});
+  const posted = await call('POST', `${V}/${d1.data.id}/post`, apprT, {});
+  const seqAfter = (await env.DB.prepare('SELECT COALESCE(SUM(last_no),0) n FROM voucher_sequences WHERE org_id = ?').bind(org).first()).n;
+  check('核准時用指定號碼，不佔用自動編號', posted.status === 200 && posted.data.number === 'P-0001' && seqAfter === seqBefore, [posted.data.number, seqBefore, seqAfter]);
+  await call('POST', `${V}/${noParty.data.id}/submit`, cashT, {});
+  const auto = await call('POST', `${V}/${noParty.data.id}/post`, apprT, {});
+  check('沒指定號碼的照常自動編號', /^115-支-\d{5}$/.test(auto.data.number), auto.data.number);
+  blocked = false;
+  try { await env.DB.prepare('UPDATE vouchers SET attachments = 9 WHERE id = ?').bind(d1.data.id).run(); } catch { blocked = true; }
+  check('已過帳傳票的附件張數也改不了', blocked);
+  const led = await call('GET', `/api/orgs/${org}/reports/ledger?account_id=${C['2103'].id}&from=2026-08-01&to=2027-07-31`, viewT);
+  check('總分類帳顯示客供商和專案', led.data.entries.some((e) => e.party_code === '22638308' && e.project_code === 'MOE115'), led.data.entries);
+  check('專案代號清單', (await call('GET', `/api/orgs/${org}/projects`, viewT)).data.some((p) => p.code === 'MOE115'));
+  const rev = await call('POST', `${V}/${d1.data.id}/reverse`, apprT, { reason: '測試', voucher_date: '2026-09-11' });
+  check('沖銷傳票保留客供商和專案', rev.status === 200 && rev.data.reversal.lines[0].party_code === '22638308' && rev.data.reversal.lines[0].credit === 3000, rev.data);
+
+  console.log('匯入客戶供應商');
+  // 仿原系統列印版面：每頁重複校名、報表名稱、欄名，欄位有空欄
+  const H = ['客供商代號', '公司名稱', null, null, null, '統一編號', '聯絡人', '電話', '行動電話', null, '傳真', '聯絡地址', null, null, null, '等級', '銷售折數'];
+  const page = (n) => [['大華學校財團法人大華高中'], [null, null, null, null, null, null, null, '客戶供商對照表'], [null, null, null, null, null, null, null, null, null, null, null, null, null, '頁    次:', null, `${n} / 2`], H];
+  const rowsX = [
+    ...page(1).slice(1),
+    ['00549186', '益佳商行', null, null, null, '00549186', null, null, null, null, null, '臺北市北投區中央南路1段154號1樓', null, null, null, null, 100],
+    ['22638308', '才興國際企業股份有限公司', null, null, null, '22638308', '陳先生', '02-25917000', '0939705635', null, '02-25930519', '台北市', null, null, null, null, 100],
+    ['114-1', null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 100],
+    ['A1001', '王小明', null, null, null, '1234', null, null, null, null, null, null, null, null, null, null, 100],
+    ...page(2),
+    ['00549186', '益佳商行（重複）', null, null, null, null, null, null, null, null, null, null, null, null, null, null, 100],
+    ['ae61037', '臺淑玲', null, null, null, null, null, null, null, null, null, '新北市淡水區', null, null, null, null, 100],
+  ];
+  const xb = writeXlsx([{ name: 'Report', preface: ['大華學校財團法人大華高中'], rows: rowsX }]);
+  const parsedP = parsePartySheets(await readXlsx(ab(xb)));
+  check('讀得懂原系統列印版面，每頁表頭略過', parsedP.rows.length === 6 && parsedP.rows[0].code === '00549186' && parsedP.rows[0].full_name === '益佳商行' && parsedP.rows[0].contact_addr.startsWith('臺北市'), parsedP);
+  const IP = `${P}/import`;
+  check('檢視者不能匯入', (await call('POST', `${IP}/plan`, viewT, { rows: parsedP.rows })).status === 403);
+  const plan = await call('POST', `${IP}/plan`, accT, { rows: parsedP.rows, default_kind: 'vendor' });
+  const pc = plan.data.counts;
+  check('預覽：新增 3、已存在 1、檔案重複 1、沒名稱 1', pc.create === 3 && pc.exists === 1 && pc.dup === 1 && pc.failed === 1, pc);
+  check('報告：沒有名稱的列、統編格式錯', plan.data.issues.some((x) => x.code === '114-1' && x.category === '資料不完整')
+    && plan.data.issues.some((x) => x.code === 'A1001' && x.category === '欄位格式錯誤' && x.level === 'warn'), plan.data.issues);
+  const cm = await call('POST', `${IP}/commit`, accT, { rows: parsedP.rows, default_kind: 'vendor', source_name: '客戶供應商對照表.xlsx' });
+  const list = (await call('GET', P, accT)).data;
+  const A1 = list.find((p) => p.code === 'A1001');
+  check('匯入：建立 3 筆、原有資料沒被改', cm.status === 201 && cm.data.created === 3 && list.find((p) => p.code === '22638308').short_name === '才興國際'
+    && A1 && A1.tax_id === null && A1.kind === 'vendor' && list.find((p) => p.code === '00549186').full_name === '益佳商行', cm.data);
+  const hist = await call('GET', `${P}/imports`, accT);
+  const rep = await call('GET', `${P}/imports/${hist.data[0].id}/report`, accT);
+  check('匯入紀錄可以再取得報告', hist.data.length === 1 && rep.data.rows.length === 6 && rep.data.issues.length === plan.data.issues.length, rep.data);
+  const xs = await readXlsx(ab(writeXlsx(partyReportSheets(rep.data, { source: 'x.xlsx' }))));
+  check('匯入錯誤報告 Excel：摘要、問題清單、逐列結果', xs.map((x) => x.name).join() === '摘要,問題清單,逐列結果' && xs[1].rows.some((r) => r[4] === '114-1'), xs.map((x) => x.name));
+  const again = await call('POST', `${IP}/commit`, accT, { rows: parsedP.rows, source_name: 'x.xlsx' });
+  check('同一個檔案再匯入：全部略過，不會重複', again.status === 400 && (await call('GET', P, accT)).data.length === list.length, again.data);
+  // 範本可以讀回來
+  const tpl = await readXlsx(ab(writeXlsx(partyTemplateSheets(list))));
+  const back = parsePartySheets(tpl);
+  check('匯出的 Excel 可以原樣讀回', back.rows.length === list.length && back.rows.find((r) => r.code === '22638308').lng === '121.52' && back.rows.find((r) => r.code === '22638308').kind === '供應商', back.rows[0]);
+  blocked = false;
+  try { await env.DB.prepare('DELETE FROM parties WHERE id = ?').bind(vend.id).run(); } catch { blocked = true; }
+  check('資料庫層禁止刪除客戶供應商', blocked);
 }
 
 await dispose();
