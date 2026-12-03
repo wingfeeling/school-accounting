@@ -277,6 +277,64 @@ check('日記帳金額等於試算表本期發生額', jn.data.debit === tb.data
 check('A 校看不到 B 校報表', (await call('GET', `/api/orgs/${other}/reports/trial-balance?from=2026-08-01&to=2027-07-31`, accT)).status === 403);
 check('不能查別校的科目明細', (await call('GET', `${RP}/ledger?account_id=${(await call('GET', `/api/orgs/${other}/accounts`, sa)).data[3].id}&from=2026-08-01&to=2027-07-31`, viewT)).status === 400);
 
+console.log('四大財務報表');
+{
+  const fo = (await call('POST', '/api/orgs', sa, { name: '四表測試高中', allowed_domains: 'mail.thvs.tp.edu.tw', admin_email: 'admin@mail.thvs.tp.edu.tw' })).data.org.id;
+  await call('PATCH', `/api/orgs/${fo}`, adminT, { require_separate_approver: false });
+  await call('POST', `/api/orgs/${fo}/members`, adminT, { email: 'view@mail.thvs.tp.edu.tw', role: 'viewer' });
+  const A = Object.fromEntries((await call('GET', `/api/orgs/${fo}/accounts`, adminT)).data.map((a) => [a.code, a.id]));
+  const post = async (date, dr, cr, amt) => {
+    const v = await call('POST', `/api/orgs/${fo}/vouchers`, adminT, { voucher_type: 'transfer', voucher_date: date, description: `${dr}/${cr}`,
+      lines: [{ account_id: A[dr], debit: amt }, { account_id: A[cr], credit: amt }] });
+    await call('POST', `/api/orgs/${fo}/vouchers/${v.data.id}/submit`, adminT, {});
+    return call('POST', `/api/orgs/${fo}/vouchers/${v.data.id}/post`, adminT, {});
+  };
+  await post('2026-03-01', '1101', '3101', 1000000); // 114 學年度：創校基金
+  await post('2026-03-02', '1101', '4101', 50000);   // 114 學年度：收支差額（尚未結轉）
+  await post('2026-08-10', '1102', '4101', 300000);  // 學費
+  await post('2026-08-20', '1304', '1102', 120000);  // 買設備（投資活動）
+  await post('2026-09-01', '5202', '1101', 80000);   // 教學業務費（營業成本）
+  await post('2026-09-05', '5102', '2104', 30000);   // 行政業務費，尚未付款（應付費用）
+  await post('2026-09-10', '5204', '1307', 10000);   // 折舊
+  await post('2026-09-15', '1101', '4601', 5000);    // 利息收入（業外）
+  await post('2026-09-20', '1102', '2201', 200000);  // 長期借款（籌資）
+  await post('2026-09-25', '1105', '4102', 40000);   // 雜費尚未收現（應收帳款）
+  await post('2026-09-28', '5701', '1101', 2000);    // 利息費用（業外）
+  const last = await post('2026-09-30', '1102', '3201', 25000); // 捐贈公積
+  check('四表測試傳票都已過帳', last.status === 200, last.data);
+  const FS = `/api/orgs/${fo}/reports/financial-statements`;
+  const fs = await call('GET', `${FS}?from=2026-08-01&to=2026-09-30`, viewT);
+  check('檢視者可以看四大報表', fs.status === 200, fs.data);
+  const { income_statement: is, balance_sheet: bs, cash_flow: cf, equity_changes: ec } = fs.data;
+  check('損益表：營業收入 340,000、營業成本 90,000、毛利 250,000', is.revenue.total === 340000 && is.cost.total === 90000 && is.gross_profit === 250000, [is.revenue.total, is.cost.total, is.gross_profit]);
+  check('損益表：營業費用 30,000、營業利益 220,000', is.opex.total === 30000 && is.operating_income === 220000);
+  check('損益表：業外收支 ± 後稅前餘絀 223,000、本期餘絀 223,000', is.other_income.total === 5000 && is.other_expense.total === 2000 && is.pre_tax_income === 223000 && is.net_income === 223000, is.net_income);
+  check('損益表：毛利率 73.53%', is.ratios.gross_margin === 0.7353, is.ratios);
+  const bc = bs.closing;
+  check('資產負債表：期末資產 1,528,000 = 負債 230,000 + 淨值 1,298,000', bc.asset.total === 1528000 && bc.liability.total === 230000 && bc.equity.total === 1298000 && bc.balanced, [bc.asset.total, bc.liability.total, bc.equity.total]);
+  check('資產負債表：累計折舊列為資產減項', bc.asset.groups.flatMap((g) => g.lines).find((l) => l.code === '1307')?.amount === -10000);
+  check('資產負債表：以前學年度與本學年度餘絀分開列', bc.equity.groups.flatMap((g) => g.lines).filter((l) => l.virtual).map((l) => l.amount).join() === '50000,223000');
+  check('資產負債表：期初（開始日前一天）也平衡，淨值 1,050,000', bs.opening.date === '2026-07-31' && bs.opening.balanced && bs.opening.equity.total === 1050000, bs.opening.equity.total);
+  check('資產負債表：流動比率', bc.ratios.current_ratio === Math.round((1418000 / 30000) * 10000) / 10000, bc.ratios);
+  check('現金流量表：營業 223,000、投資 −120,000、籌資 225,000', cf.operating.total === 223000 && cf.investing.total === -120000 && cf.financing.total === 225000, [cf.operating.total, cf.investing.total, cf.financing.total]);
+  check('現金流量表：折舊加回、應收增加扣除、應付增加加回', cf.operating.lines.some((l) => l.amount === 10000 && /折舊/.test(l.name)) && cf.operating.lines.some((l) => l.code === '1105' && l.amount === -40000) && cf.operating.lines.some((l) => l.code === '2104' && l.amount === 30000));
+  check('現金流量表：期初現金 1,050,000 + 淨增 328,000 = 期末 1,378,000', cf.opening_cash === 1050000 && cf.net_change === 328000 && cf.closing_cash === 1378000 && cf.reconciled, [cf.opening_cash, cf.net_change, cf.closing_cash]);
+  const ER = Object.fromEntries(ec.rows.map((r) => [r.key, r]));
+  check('權益變動表：期初 1,050,000、本期餘絀 223,000、增加 25,000、期末 1,298,000', ER.opening.total === 1050000 && ER.net_income.total === 223000 && ER.increase.total === 25000 && ER.closing.total === 1298000, ec.rows.map((r) => r.total));
+  check('權益變動表：基金、公積、累積餘絀各欄正確', ER.closing.values.fund === 1000000 && ER.closing.values.reserve === 25000 && ER.closing.values.retained === 273000);
+  check('四表勾稽全部通過', fs.data.checks.every((c) => c.ok) && fs.data.checks.length === 4, fs.data.checks);
+  // 自行結轉收支到累積餘絀：總數不變、報表照樣平衡
+  await post('2026-09-30', '4101', '3301', 50000);
+  const fs2 = (await call('GET', `${FS}?from=2026-08-01&to=2026-09-30`, viewT)).data;
+  check('自行結轉後四表仍勾稽、期末淨值不變', fs2.checks.every((c) => c.ok) && fs2.balance_sheet.closing.equity.total === 1298000 && fs2.cash_flow.net_change === 328000, fs2.checks);
+  const fsY = (await call('GET', `${FS}?from=2025-08-01&to=2027-07-31`, viewT)).data;
+  check('跨學年度的區間也勾稽', fsY.checks.every((c) => c.ok) && fsY.cash_flow.opening_cash === 0, fsY.checks);
+  check('四表：開始日晚於結束日被擋', (await call('GET', `${FS}?from=2026-09-30&to=2026-08-01`, viewT)).status === 400);
+  check('四表：A 校看不到 B 校', (await call('GET', `/api/orgs/${other}/reports/financial-statements?from=2026-08-01&to=2026-09-30`, viewT)).status === 403);
+  const fsMain = (await call('GET', `${RP}/financial-statements?from=2026-08-01&to=2027-07-31`, viewT)).data;
+  check('有沖銷傳票的學校，四表也全部勾稽', fsMain.checks.every((c) => c.ok), fsMain.checks);
+}
+
 console.log('從原系統匯入總分類帳');
 {
   const buf = readFileSync(new URL('./fixtures/sample-old-gl.xlsx', import.meta.url));

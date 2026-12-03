@@ -245,3 +245,26 @@ select.plain { font: inherit; padding: 7px 10px; border: 1px solid var(--line); 
 .party-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
 .party-form .wide2 { grid-column: span 2; }
 @media (max-width: 720px) { .party-form .wide2 { grid-column: auto; } }
+
+/* 四大財務報表 */
+.report-table.fs { min-width: 560px; }
+.report-table.fs td.num { white-space: nowrap; }
+.report-table.fs tr.fs-head td { font-weight: 600; padding-top: 12px; }
+.report-table.fs tr.fs-line td.fs-label { padding-left: 30px; }
+.report-table.fs tr.fs-sub td { font-weight: 600; border-top: 1px solid var(--line); }
+.report-table.fs tr.fs-sub td.fs-label { padding-left: 20px; }
+.report-table.fs tr.fs-total td { font-weight: 700; background: color-mix(in srgb, var(--bg) 55%, transparent); }
+.report-table.fs tr.fs-grand td { font-weight: 700; border-top: 1px solid var(--ink); border-bottom: 3px double var(--ink); }
+.fs-ratios { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 10px 0 14px; }
+.fs-ratio { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.fs-ratio-v { font-size: 1.35em; font-weight: 700; margin: 2px 0; font-variant-numeric: tabular-nums; }
+.fs-checks { margin-top: 18px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+.fs-checks h3 { margin: 0 0 6px; }
+.fs-checks ul { margin: 0; padding-left: 4px; list-style: none; }
+.fs-checks li.ok { color: var(--ok, #1a7f37); }
+.fs-checks li.bad { color: var(--bad, #c62828); font-weight: 600; }
+@media print {
+  .fs-ratios { grid-template-columns: repeat(4, 1fr); }
+  .fs-ratio, .fs-checks { border-color: #999; }
+  .report-table.fs tr.fs-grand td { border-bottom: 3px double #000 !important; }
+}

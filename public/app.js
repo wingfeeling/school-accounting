@@ -482,7 +482,8 @@ async function voucherEditor(ctxV) {
 }
 
 // ---------- 報表 ----------
-const RTABS = [['trial', '試算表'], ['ledger', '總分類帳'], ['journal', '日記帳']];
+const RTABS = [['trial', '試算表'], ['ledger', '總分類帳'], ['journal', '日記帳'], ['bs', '資產負債表'], ['is', '綜合損益表'], ['cf', '現金流量表'], ['eq', '權益變動表']];
+const FS_KINDS = new Set(['bs', 'is', 'cf', 'eq']);
 const sideAmt = (n) => [n > 0 ? money(n) : '', n < 0 ? money(-n) : ''];
 const balText = (n) => (n ? `${money(Math.abs(n))} ${n > 0 ? '借' : '貸'}` : '0');
 
@@ -531,7 +532,7 @@ async function viewReports() {
 
   let body;
   try {
-    body = r.kind === 'trial' ? await reportTrial(r) : r.kind === 'ledger' ? await reportLedger(r) : await reportJournal(r);
+    body = r.kind === 'trial' ? await reportTrial(r) : r.kind === 'ledger' ? await reportLedger(r) : r.kind === 'journal' ? await reportJournal(r) : await reportStatement(r);
   } catch (err) { body = h('p', { class: 'error' }, err.message); }
   const title = RTABS.find((t) => t[0] === r.kind)[1];
   return h('section', { class: 'report' },
@@ -541,7 +542,7 @@ async function viewReports() {
     h('div', { class: 'print-head' },
       h('div', { class: 'ph-school' }, org?.name || ''),
       h('div', { class: 'ph-title' }, title),
-      h('div', { class: 'ph-range' }, `${r.from} 至 ${r.to}　（${r.fy} 學年度）　單位：新臺幣元`)),
+      h('div', { class: 'ph-range' }, r.kind === 'bs' ? `${r.to}（期初比較：${prevDay(r.from)}）　單位：新臺幣元` : `${r.from} 至 ${r.to}　（${r.fy} 學年度）　單位：新臺幣元`)),
     body,
     h('div', { class: 'print-foot' }, `列印時間：${new Date().toLocaleString('zh-TW', { hour12: false })}　列印人：${state.me.user.email}`));
 }
@@ -609,6 +610,139 @@ async function reportJournal(r) {
         h('td', {}, i ? (l.memo && l.memo !== v.description ? l.memo : '') : [v.description, v.status === 'reversed' ? h('span', { class: 'pill tiny' }, '已沖銷') : null, l.memo && l.memo !== v.description ? `－${l.memo}` : null]),
         h('td', { class: 'num' }, l.debit ? money(l.debit) : ''), h('td', { class: 'num' }, l.credit ? money(l.credit) : ''))))),
     h('tfoot', {}, h('tr', {}, h('td', { colspan: 4 }, `合計（${d.vouchers.length} 張傳票）`), h('td', { class: 'num' }, money(d.debit)), h('td', { class: 'num' }, money(d.credit))))));
+}
+
+// ---------- 四大財務報表 ----------
+const prevDay = (s) => new Date(Date.parse(s + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
+const amt = (n) => (n < 0 ? `(${money(-n)})` : money(n)); // 負數用括號表示，財報慣例
+const pct = (x) => (x == null ? '—' : `${(x * 100).toFixed(2)}%`);
+const times = (x) => (x == null ? '—' : `${x.toFixed(2)} 倍`);
+
+async function loadStatements(r) {
+  const key = `${state.orgId}|${r.from}|${r.to}`;
+  if (r.fs?.key !== key) r.fs = { key, data: await api('GET', `/api/orgs/${state.orgId}/reports/financial-statements?from=${r.from}&to=${r.to}`) };
+  return r.fs.data;
+}
+
+function fsTable(head, rows) {
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'grid report-table fs' },
+    h('thead', {}, h('tr', {}, head.map((x, i) => h('th', { class: i ? 'num' : '' }, x)))),
+    h('tbody', {}, rows)));
+}
+// kind: 'head'（區段標題）、'line'（科目）、'sub'（小計）、'total'（合計）、'grand'（最終結果）
+function fsRow(kind, label, values, code) {
+  return h('tr', { class: `fs-${kind}` },
+    h('td', { class: 'fs-label' }, code ? h('span', { class: 'code' }, code + ' ') : null, label),
+    values.map((v) => h('td', { class: 'num' }, v == null ? '' : amt(v))));
+}
+function ratioCards(items) {
+  return h('div', { class: 'fs-ratios' }, items.map(([label, value, hint]) => h('div', { class: 'fs-ratio' },
+    h('div', { class: 'muted small' }, label), h('div', { class: 'fs-ratio-v' }, value), hint ? h('div', { class: 'muted small' }, hint) : null)));
+}
+function checksBox(d) {
+  return h('div', { class: 'fs-checks' }, h('h3', { class: 'sub' }, '四大報表勾稽'),
+    h('ul', {}, d.checks.map((c) => h('li', { class: c.ok ? 'ok' : 'bad' }, c.ok ? '✓ ' : '✗ ', c.label))),
+    d.checks.every((c) => c.ok) ? null : h('p', { class: 'error' }, '有勾稽不符，請聯絡系統管理員。'));
+}
+const goTab = (r, k) => h('button', { class: 'link', onclick: () => { r.kind = k; render(); } }, RTABS.find((t) => t[0] === k)[1]);
+
+async function reportStatement(r) {
+  const d = await loadStatements(r);
+  const body = r.kind === 'bs' ? stmtBalance(d, r) : r.kind === 'is' ? stmtIncome(d, r) : r.kind === 'cf' ? stmtCash(d, r) : stmtEquity(d, r);
+  return h('div', {}, body, checksBox(d));
+}
+
+function stmtBalance(d, r) {
+  const { opening: o, closing: c } = d.balance_sheet;
+  // 期末、期初兩欄並列：用代碼對齊
+  const pair = (cat) => {
+    const groups = new Map();
+    for (const [i, side] of [[0, c], [1, o]]) for (const g of side[cat].groups) {
+      const G = groups.get(g.code + g.name) || { code: g.code, name: g.name, total: [0, 0], lines: new Map() };
+      G.total[i] = g.total;
+      for (const l of g.lines) { const k = l.virtual ? 'v' + l.name : l.code; const L = G.lines.get(k) || { ...l, v: [0, 0] }; L.v[i] = l.amount; G.lines.set(k, L); }
+      groups.set(g.code + g.name, G);
+    }
+    return [...groups.values()].sort((x, y) => x.code.localeCompare(y.code)).flatMap((g) => [
+      fsRow('head', g.name, [null, null], g.code),
+      ...[...g.lines.values()].map((l) => fsRow('line', l.name, l.v, l.code)),
+      fsRow('sub', `${g.name}合計`, g.total)]);
+  };
+  const head = ['會計項目', `期末 ${c.date}`, `期初 ${o.date}`];
+  return h('div', {},
+    h('p', { class: 'muted small no-print' }, '特定日期的財務狀況快照：資產 ＝ 負債 ＋ 淨值（權益）。學校的「淨值」相當於公司的股東權益。'),
+    ratioCards([
+      ['流動比率（流動資產 ÷ 流動負債）', times(c.ratios.current_ratio), '短期償債能力，通常 > 1.5 倍較安全'],
+      ['負債比率（負債 ÷ 資產）', pct(c.ratios.debt_ratio), '越低代表財務結構越穩健'],
+      ['淨值比率（淨值 ÷ 資產）', pct(c.ratios.equity_ratio), ''],
+      ['資產 ＝ 負債 ＋ 淨值', c.balanced ? '平衡 ✓' : '不平衡 ✗', `${money(c.asset.total)} ＝ ${money(c.liability.total)} ＋ ${money(c.equity.total)}`],
+    ]),
+    fsTable(head, [
+      fsRow('total', '資產', [null, null]), ...pair('asset'), fsRow('grand', '資產總計', [c.asset.total, o.asset.total]),
+      fsRow('total', '負債', [null, null]), ...pair('liability'), fsRow('grand', '負債總計', [c.liability.total, o.liability.total]),
+      fsRow('total', '淨值（權益）', [null, null]), ...pair('equity'), fsRow('grand', '淨值（權益）總計', [c.equity.total, o.equity.total]),
+      fsRow('grand', '負債及淨值總計', [c.liabilities_and_equity, o.liabilities_and_equity])]),
+    h('p', { class: 'muted small' }, '年度結帳功能完成前，收益減費用的差額以「學年度餘絀（尚未結轉）」列在累積餘絀，金額就是', goTab(r, 'is'), '的本期餘絀累計。'));
+}
+
+function stmtIncome(d, r) {
+  const s = d.income_statement;
+  const section = (title, x, totalLabel) => x.lines.length
+    ? [fsRow('head', title, [null]), ...x.lines.map((l) => fsRow('line', l.name, [l.amount], l.code)), fsRow('sub', totalLabel, [x.total])]
+    : [fsRow('sub', totalLabel, [0])];
+  return h('div', {},
+    h('p', { class: 'muted small no-print' }, '一段期間的經營成果：營業收入 − 營業成本 − 營業費用 ± 業外收支 − 所得稅 ＝ 本期餘絀（淨利或淨損）。'),
+    ratioCards([
+      ['毛利率（毛利 ÷ 營業收入）', pct(s.ratios.gross_margin), ''],
+      ['營業利益率', pct(s.ratios.operating_margin), '本業的經營效率'],
+      ['淨利率（本期餘絀 ÷ 營業收入）', pct(s.ratios.net_margin), ''],
+      ['本期餘絀', amt(s.net_income), s.net_income >= 0 ? '賸餘（淨利）' : '短絀（淨損）'],
+    ]),
+    fsTable(['會計項目', `${d.from} 至 ${d.to}`], [
+      ...section('營業收入', s.revenue, '營業收入合計'),
+      ...section('營業成本（教學、獎助與各項活動成本）', s.cost, '營業成本合計'),
+      fsRow('total', '營業毛利（毛損）', [s.gross_profit]),
+      ...section('營業費用（行政管理）', s.opex, '營業費用合計'),
+      fsRow('total', '營業利益（損失）', [s.operating_income]),
+      ...section('營業外收入', s.other_income, '營業外收入合計'),
+      ...section('營業外支出', s.other_expense, '營業外支出合計'),
+      fsRow('total', '稅前餘絀', [s.pre_tax_income]),
+      fsRow('line', '所得稅費用', [s.tax.total]),
+      fsRow('grand', '本期餘絀（淨利／淨損）', [s.net_income]),
+      fsRow('line', '其他綜合損益', [s.other_comprehensive_income]),
+      fsRow('grand', '本期綜合餘絀總額', [s.comprehensive_income])]),
+    h('p', { class: 'muted small' }, '分類方式：41～45 為營業收入、46～47 為營業外收入；52～56 為營業成本、51 為營業費用、57～58 為營業外支出；名稱含「所得稅」的費用科目列為所得稅。學校自訂的子科目跟著上層科目分類。本期餘絀會轉入', goTab(r, 'eq'), '的累積餘絀。'));
+}
+
+function stmtCash(d, r) {
+  const c = d.cash_flow;
+  const section = (title, x, totalLabel) => [fsRow('head', title, [null]), ...x.lines.map((l) => fsRow('line', l.name, [l.amount], l.code)), fsRow('sub', totalLabel, [x.total])];
+  return h('div', {},
+    h('p', { class: 'muted small no-print' }, '一段期間的現金來源與去向（間接法）：從本期餘絀出發，調整不影響現金的項目，看帳面獲利有沒有真實現金支撐。'),
+    ratioCards([
+      ['營業活動淨現金流', amt(c.operating.total), '本業的造血能力'],
+      ['營業現金流 ÷ 本期餘絀', times(c.ratios.cash_to_income), '> 1 代表獲利有現金支撐'],
+      ['自由現金流（營業 ＋ 投資）', amt(c.operating.total + c.investing.total), ''],
+      ['本期現金淨增減', amt(c.net_change), ''],
+    ]),
+    fsTable(['項目', `${d.from} 至 ${d.to}`], [
+      ...section('營業活動之現金流量', c.operating, '營業活動之淨現金流入（流出）'),
+      ...section('投資活動之現金流量', c.investing, '投資活動之淨現金流入（流出）'),
+      ...section('籌資活動之現金流量', c.financing, '籌資活動之淨現金流入（流出）'),
+      fsRow('total', '本期現金及約當現金淨增加（減少）', [c.net_change]),
+      fsRow('line', `期初現金及約當現金餘額（${d.open_date}）`, [c.opening_cash]),
+      fsRow('grand', `期末現金及約當現金餘額（${d.to}）`, [c.closing_cash])]),
+    h('p', { class: 'muted small' }, '現金及約當現金 ＝ 1101 現金 ＋ 1102 銀行存款（含子科目）。期末餘額和', goTab(r, 'bs'), '一致。投資活動：短期投資、長期投資、不動產廠房設備、無形資產、存出保證金；籌資活動：借款、存入保證金、基金與公積增減。'));
+}
+
+function stmtEquity(d, r) {
+  const e = d.equity_changes;
+  const head = ['項目', ...e.columns.map((c) => `${c.label}（${c.note}）`), '淨值合計'];
+  return h('div', {},
+    h('p', { class: 'muted small no-print' }, '一段期間淨值（權益）各組成項目的增減原因，連結', goTab(r, 'is'), '的本期餘絀與', goTab(r, 'bs'), '的淨值。'),
+    fsTable(head, e.rows.map((row) => fsRow(row.key === 'opening' || row.key === 'closing' ? 'grand' : 'line', row.label,
+      [...e.columns.map((c) => row.values[c.key]), row.total]))),
+    h('p', { class: 'muted small' }, '累積餘絀包含年度結帳前尚未結轉的收支差額。自行開傳票把收支結轉到累積餘絀時，會列在「本期增加」，同時本期餘絀減少相同金額，期末餘額不變。'));
 }
 
 // ---------- 從原系統匯入 ----------

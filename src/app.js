@@ -6,6 +6,7 @@ import { buildTemplate, TEMPLATE_NAME } from './coa-private-school.js';
 import { HttpError, json, now, uuid, csv, str, auditStmt } from './util.js';
 import * as V from './vouchers.js';
 import * as R from './reports.js';
+import { financialStatements } from './statements.js';
 import * as I from './imports.js';
 import * as C from './coa-import.js';
 import * as P from './parties.js';
@@ -433,7 +434,7 @@ export function createApp({ verify = verifyFirebaseToken } = {}) {
         }
       }
 
-      const rm = path.match(/^\/api\/orgs\/([^/]+)\/reports\/(fiscal-years|trial-balance|ledger|journal)$/);
+      const rm = path.match(/^\/api\/orgs\/([^/]+)\/reports\/(fiscal-years|trial-balance|ledger|journal|financial-statements)$/);
       if (rm && method === 'GET') {
         const { org, role } = await orgAccess(db, ctx, rm[1]);
         need(role, 'reports.read');
@@ -441,6 +442,7 @@ export function createApp({ verify = verifyFirebaseToken } = {}) {
         if (rm[2] === 'trial-balance') return json(await R.trialBalance(db, org, url));
         if (rm[2] === 'ledger') return json(await R.ledger(db, org, url));
         if (rm[2] === 'journal') return json(await R.journal(db, org, url));
+        if (rm[2] === 'financial-statements') return json(await financialStatements(db, org, url));
       }
 
       // 用 Excel 匯入會計科目（要放在下面的 imports/:id 前面）
